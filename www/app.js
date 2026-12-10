@@ -7,7 +7,7 @@
 const PTCG = 'https://api.pokemontcg.io/v2';
 const DEX = 'https://api.tcgdex.net/v2/en';
 const PAGE = 24;
-const APP_V = 4;
+const APP_V = 5;
 const FALLBACK_RATES = { EUR: 11.0, USD: 9.5 }; // används bara om kursen inte går att hämta
 const K = { col: 'kk.collection.v1', hist: 'kk.hist.v1', total: 'kk.total.v1', rates: 'kk.rates.v1', key: 'kk.apikey' };
 
@@ -544,7 +544,7 @@ async function startScanner() {
   }
   sst('Laddar textigenkänningen… (första gången ca 3 MB)', '');
   try { ocrProgress = () => { }; await getOcr(); } catch { sst('Textigenkänningen gick inte att ladda. Kontrollera nätet och försök igen.', ''); return; }
-  SC.on = true; SC.hits = {}; SC.nameOnly = {}; SC.frames = 0;
+  SC.on = true; SC.hits = {}; SC.nameOnly = {}; SC.frames = 0; SC.lastNum = null;
   sst('Håll kortet inom ramen', '');
   while (SC.on) {
     try { await scanFrame(); } catch { }
@@ -569,10 +569,12 @@ async function scanFrame() {
   SC.frames++;
   // Kortnumret: nedre kanten, hela bredden (nya kort har det till vänster, äldre till höger)
   await w.setParameters({ tessedit_pageseg_mode: '11', tessedit_char_whitelist: '0123456789/ ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz' });
-  const numC = cropTo(card, 0, H * 0.84, W, H * 0.16, 1600);
-  const rn = await w.recognize(numC);
+  // Växla mellan nedre vänstra hörnet (nya kort), nedre högra (äldre kort) och hela nederkanten
+  const z = [[0, 0.87, 0.55, 0.13, 1400], [0.45, 0.87, 0.55, 0.13, 1400], [0, 0.84, 1, 0.16, 1600]][SC.frames % 3];
+  const rn = await w.recognize(cropTo(card, W * z[0], H * z[1], W * z[2], H * z[3], z[4]));
   if (!SC.on) return;
-  const info = findNumber(rn.data.text || '');
+  let info = findNumber(rn.data.text || '');
+  if (info) SC.lastNum = { info, f: SC.frames }; else if (SC.lastNum && SC.frames - SC.lastNum.f <= 3) info = SC.lastNum.info;
   // Namnet: översta raden
   await w.setParameters({ tessedit_pageseg_mode: '6', tessedit_char_whitelist: '' });
   const rt = await w.recognize(cropTo(card, 0, H * 0.01, W * 0.85, H * 0.13, 1400));
@@ -581,37 +583,75 @@ async function scanFrame() {
   const nw = nameWord(nameText);
   sst(null, [nw, info?.raw].filter(Boolean).join(' · '));
 
-  let cands = [], byNumber = false;
+  const numOk = c => info && String(parseInt(c.number, 10) || c.number).toUpperCase() === String(info.num).toUpperCase() && (!info.total || String(c.setTotal) === info.total);
   try {
-    if (info?.total) { cands = await ptcgFind(`number:"${info.num}" (set.printedTotal:${info.total} OR set.total:${info.total})`); byNumber = true; }
-    else if (info?.num && nw.length >= 4) { cands = await ptcgFind(`number:"${info.num}" name:${nw.slice(0, 3)}*`); byNumber = true; }
-    if (!cands.length && nw.length >= 4) { cands = await ptcgFind(`name:${nw.slice(0, 4)}*`); byNumber = false; }
-  } catch { sst('Kortdatabasen svarar inte just nu…', null); return; }
-  if (!SC.on) return;
-  cands.forEach(c => c._s = nameSim(c.name, nameText));
-  cands.sort((a, b) => b._s - a._s);
-  const best = cands[0];
-  if (byNumber && best && (best._s >= 0.5 || cands.length === 1)) {
-    SC.hits[best.id] = (SC.hits[best.id] || 0) + 1;
-    sst(`Hittade ${best.name} ${best.number}/${best.setTotal || ''}…`, null);
-    if (best._s >= 0.8 || SC.hits[best.id] >= 2) return foundCard(best, cands);
-    return;
-  }
-  if (best && best._s >= 0.8) {
-    const nm = best.name; SC.nameOnly[nm] = (SC.nameOnly[nm] || 0) + 1;
-    sst(`Ser ut som ${nm}. Håll så att kortnumret längst ner syns.`, null);
-    if (SC.nameOnly[nm] >= 6) {
-      closeScanner(); navigator.vibrate?.(40);
-      $('#q') && ($('#q').value = nm); runSearch(nm, 1);
+    // 1) Kortnummer + setstorlek, och namnet måste stämma
+    if (info?.total) {
+      const cands = await ptcgFind(`number:"${info.num}" (set.printedTotal:${info.total} OR set.total:${info.total})`);
+      if (!SC.on) return;
+      cands.forEach(c => c._s = nameSim(c.name, nameText)); cands.sort((a, b) => b._s - a._s);
+      const best = cands[0];
+      if (best && best._s >= 0.6) {
+        SC.hits[best.id] = (SC.hits[best.id] || 0) + 1;
+        sst(`Hittade ${best.name} ${best.number}/${best.setTotal || ''}…`, null);
+        if (best._s >= 0.8 || SC.hits[best.id] >= 2) return foundCard(best, cands.filter(c => c._s >= 0.6));
+        return;
+      }
     }
-    return;
-  }
+    // 2) Namnet (tål felstavning) och sedan rätt nummer bland korten med det namnet
+    if (nw.length >= 4) {
+      const byName = await ptcgFind(`name:${nw.slice(0, 4)}*`);
+      if (!SC.on) return;
+      byName.forEach(c => c._s = nameSim(c.name, nameText));
+      const top = byName.filter(c => c._s >= 0.75).sort((a, b) => b._s - a._s);
+      if (top.length) {
+        const nm = top[0].name; const same = top.filter(c => c.name === nm);
+        const exact = info ? same.find(numOk) : null;
+        if (exact) { SC.hits[exact.id] = (SC.hits[exact.id] || 0) + 1; if (SC.hits[exact.id] >= 2 || top[0]._s >= 0.85) return foundCard(exact, same); return; }
+        SC.nameOnly[nm] = (SC.nameOnly[nm] || 0) + 1;
+        if (!info) {
+          sst(`Ser ut som ${nm}. Håll så att kortnumret längst ner syns.`, null);
+          if (SC.nameOnly[nm] >= 6) return showNameResults(nm, same, '');
+          return;
+        }
+        sst(`Ser ut som ${nm} ${info.raw}. Letar…`, null);
+        if (SC.nameOnly[nm] >= 2) {
+          // Prova reservdatabasen (TCGdex), som ofta har nyare set
+          const dx = await dexExact(nm, info);
+          if (!SC.on) return;
+          if (dx) return foundCard(dx, [dx]);
+          return showNameResults(nm, same, `Hittade inte exakt ${nm} ${info.raw} i prisdatabasen, den kan vara för ny. Här är andra ${nm}-kort.`);
+        }
+        return;
+      }
+    }
+  } catch { sst('Kortdatabasen svarar inte just nu…', null); return; }
   if (SC.frames > 3) sst('Håll kortet stilla inom ramen, med bra ljus och utan reflexer', null);
+}
+const dexCache = new Map();
+async function dexExact(name, info) {
+  const key = name + '|' + info.raw; if (dexCache.has(key)) return dexCache.get(key);
+  let found = null;
+  try {
+    const list = await getJSON(`${DEX}/cards?name=eq:${encodeURIComponent(name)}`, {}, 12000);
+    const hits = (Array.isArray(list) ? list : []).filter(c => String(parseInt(c.localId, 10) || c.localId).toUpperCase() === String(info.num).toUpperCase()).slice(0, 6);
+    for (const h of hits) {
+      const c = await getCard('dex', h.id);
+      if (!info.total || String(c.setTotal) === info.total) { found = c; break; }
+    }
+  } catch { }
+  dexCache.set(key, found); return found;
+}
+function showNameResults(nm, cards, note) {
+  closeScanner(); navigator.vibrate?.(40);
+  S.q = nm; S.cards = cards; S.src = 'ptcg'; S.more = false; S.page = 1; S.loading = false; S.error = null; S.scanErr = '';
+  S.scanNote = note || `Skannat: ${nm}. Välj rätt version nedan, eller sök med kortnumret.`;
+  if (location.hash && location.hash !== '#sok') location.hash = '#sok'; else renderSearch();
 }
 function foundCard(card, cands) {
   closeScanner(); navigator.vibrate?.(40);
-  S.q = `${card.name} ${card.number}${card.setTotal ? '/' + card.setTotal : ''}`; S.cards = cands; S.src = 'ptcg'; S.more = false; S.scanNote = 'Skannat kort. Fel kort? Välj ett annat nedan.'; S.scanErr = '';
-  location.hash = `#kort/ptcg/${encodeURIComponent(card.id)}`;
+  S.q = `${card.name} ${card.number}${card.setTotal ? '/' + card.setTotal : ''}`; S.cards = cands; S.src = card.src; S.more = false; S.scanNote = 'Skannat kort. Fel kort? Välj ett annat nedan.'; S.scanErr = '';
+  location.hash = `#kort/${card.src}/${encodeURIComponent(card.id)}`;
 }
 window.addEventListener('hashchange', () => { if ($('#scanner')) closeScanner(); });
 
