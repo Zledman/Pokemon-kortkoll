@@ -7,7 +7,7 @@
 const PTCG = 'https://api.pokemontcg.io/v2';
 const DEX = 'https://api.tcgdex.net/v2/en';
 const PAGE = 24;
-const APP_V = 5;
+const APP_V = 6;
 const FALLBACK_RATES = { EUR: 11.0, USD: 9.5 }; // används bara om kursen inte går att hämta
 const K = { col: 'kk.collection.v1', hist: 'kk.hist.v1', total: 'kk.total.v1', rates: 'kk.rates.v1', key: 'kk.apikey' };
 
@@ -254,13 +254,14 @@ function drawResults() {
   if (S.error) { r.innerHTML = `<div class="state"><strong>Sökningen misslyckades</strong>Kortdatabasen svarar inte just nu. Försök igen om en stund.<div class="more"><button class="btn ghost small" id="retry">Försök igen</button></div></div>`; $('#retry').onclick = () => runSearch(S.q, 1); return; }
   if (!S.q) { r.innerHTML = `<div class="chips">${SUGGEST.map(s => `<button class="chip" data-s="${esc(s)}">${esc(s)}</button>`).join('')}</div>`; r.querySelectorAll('.chip').forEach(b => b.onclick = () => { $('#q').value = b.dataset.s; runSearch(b.dataset.s, 1); }); return; }
   if (!S.cards.length) { r.innerHTML = `<div class="state"><strong>Inga kort hittades</strong>Kontrollera stavningen, eller sök bara på namnet.</div>`; return; }
-  r.innerHTML = `${S.scanNote ? `<p class="hint">${esc(S.scanNote)}</p>` : ''}${S.src === 'dex' ? '<p class="hint">Huvuddatabasen svarade inte, så resultaten kommer från en reservkälla.</p>' : ''}
+  const lk = S.scanLinks ? `<div class="panel"><h2>${esc(S.scanLinks.title)}</h2><p class="note" style="margin-top:6px">${esc(S.scanLinks.text)}</p><div class="links">${S.scanLinks.urls.map(([n, u]) => `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(n)} ↗</a>`).join('')}</div></div>` : '';
+  r.innerHTML = `${lk}${S.scanNote ? `<p class="hint">${esc(S.scanNote)}</p>` : ''}${S.src === 'dex' ? '<p class="hint">Huvuddatabasen svarade inte, så resultaten kommer från en reservkälla.</p>' : ''}
     <div class="grid">${S.cards.map(c => tileHtml(c)).join('')}</div>
     ${S.more ? `<div class="more"><button class="btn ghost" id="more" ${S.loading ? 'disabled' : ''}>${S.loading ? 'Hämtar…' : 'Visa fler'}</button></div>` : ''}`;
   const m = $('#more'); if (m) m.onclick = () => runSearch(S.q, S.page + 1);
 }
 async function runSearch(q, page) {
-  S.q = q; S.loading = true; S.error = null; S.loadMsg = ''; if (page === 1) { S.cards = []; S.scroll = 0; S.scanNote = ''; S.scanErr = ''; }
+  S.q = q; S.loading = true; S.error = null; S.loadMsg = ''; if (page === 1) { S.cards = []; S.scroll = 0; S.scanNote = ''; S.scanErr = ''; S.scanLinks = null; }
   drawResults();
   try {
     const r = await searchCards(q, page);
@@ -620,7 +621,7 @@ async function scanFrame() {
           const dx = await dexExact(nm, info);
           if (!SC.on) return;
           if (dx) return foundCard(dx, [dx]);
-          return showNameResults(nm, same, `Hittade inte exakt ${nm} ${info.raw} i prisdatabasen, den kan vara för ny. Här är andra ${nm}-kort.`);
+          return showNameResults(nm, same, `Andra ${nm}-kort som finns i databasen:`, info);
         }
         return;
       }
@@ -642,8 +643,14 @@ async function dexExact(name, info) {
   } catch { }
   dexCache.set(key, found); return found;
 }
-function showNameResults(nm, cards, note) {
+function showNameResults(nm, cards, note, info) {
   closeScanner(); navigator.vibrate?.(40);
+  const q = `${nm} ${info ? info.raw : ''}`.trim();
+  S.scanLinks = info ? {
+    title: `${nm} ${info.raw} finns inte i prisdatabasen än`,
+    text: 'Kortet är troligen för nytt, eller ett kampanjkort som de gratis kortdatabaserna inte har lagt in ännu. Kolla priset direkt hos marknadsplatserna:',
+    urls: [['Cardmarket', `https://www.cardmarket.com/en/Pokemon/Products/Search?searchString=${encodeURIComponent(nm)}`], ['TCGplayer', `https://www.tcgplayer.com/search/pokemon/product?q=${encodeURIComponent(q)}`], ['Tradera', `https://www.tradera.com/search?q=${encodeURIComponent(q)}`], ['eBay (sålda)', `https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(q + ' pokemon')}&LH_Sold=1&LH_Complete=1`]]
+  } : null;
   S.q = nm; S.cards = cards; S.src = 'ptcg'; S.more = false; S.page = 1; S.loading = false; S.error = null; S.scanErr = '';
   S.scanNote = note || `Skannat: ${nm}. Välj rätt version nedan, eller sök med kortnumret.`;
   if (location.hash && location.hash !== '#sok') location.hash = '#sok'; else renderSearch();
