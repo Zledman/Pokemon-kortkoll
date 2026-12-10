@@ -1,0 +1,463 @@
+/* Kortkoll: Pokémonkortens värde i kronor. Ingen byggprocess, bara vanlig JavaScript,
+   så att samma mapp (www/) kan paketeras med Capacitor till en mobilapp. */
+(() => {
+'use strict';
+
+// ---------- Inställningar ----------
+const PTCG = 'https://api.pokemontcg.io/v2';
+const DEX = 'https://api.tcgdex.net/v2/en';
+const PAGE = 24;
+const FALLBACK_RATES = { EUR: 11.0, USD: 9.5 }; // används bara om kursen inte går att hämta
+const K = { col: 'kk.collection.v1', hist: 'kk.hist.v1', total: 'kk.total.v1', rates: 'kk.rates.v1', key: 'kk.apikey' };
+
+// ---------- Hjälpare ----------
+const $ = (s, r = document) => r.querySelector(s);
+const view = $('#view');
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const load = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v ?? d; } catch { return d; } };
+const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { toast('Kunde inte spara på enheten'); } };
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const num = v => (typeof v === 'number' && isFinite(v) && v > 0) ? v : null;
+const sekFmt = v => {
+  if (v == null) return '–';
+  const d = v < 100 ? 2 : 0;
+  return new Intl.NumberFormat('sv-SE', { minimumFractionDigits: d, maximumFractionDigits: d }).format(v) + ' kr';
+};
+const curFmt = (v, c) => v == null ? '–' : new Intl.NumberFormat('sv-SE', { style: 'currency', currency: c }).format(v);
+const pct = (a, b) => (a && b) ? ((a - b) / b) * 100 : null;
+const chgHtml = p => p == null ? '' : `<span class="chg ${p >= 0 ? 'up' : 'down'}">${p >= 0 ? '+' : '−'}${Math.abs(p).toFixed(1).replace('.', ',')} %</span>`;
+let toastT;
+function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 2600); }
+
+async function getJSON(url, opts = {}, ms = 20000) {
+  const ac = new AbortController(); const t = setTimeout(() => ac.abort(), ms);
+  try {
+    const r = await fetch(url, { ...opts, signal: ac.signal });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } finally { clearTimeout(t); }
+}
+const ptcgHeaders = () => { const k = load(K.key, ''); return k ? { headers: { 'X-Api-Key': k } } : {}; };
+
+// ---------- Växelkurs ----------
+let rates = load(K.rates, null);
+async function loadRates() {
+  const fresh = rates && Date.now() - rates.at < 12 * 3600e3;
+  if (!fresh) {
+    for (const u of ['https://api.frankfurter.dev/v1/latest?base=EUR&symbols=SEK,USD', 'https://api.frankfurter.app/latest?from=EUR&to=SEK,USD']) {
+      try {
+        const j = await getJSON(u, {}, 8000);
+        if (j?.rates?.SEK && j?.rates?.USD) { rates = { EUR: j.rates.SEK, USD: j.rates.SEK / j.rates.USD, date: j.date, at: Date.now() }; save(K.rates, rates); break; }
+      } catch { /* prova nästa */ }
+    }
+  }
+  if (!rates) rates = { ...FALLBACK_RATES, date: null, at: 0, est: true };
+  $('#rate').textContent = `1 € = ${rates.EUR.toFixed(2).replace('.', ',')} kr${rates.est ? ' (uppsk.)' : ''}`;
+}
+const toSek = (v, cur) => v == null || !rates ? null : v * rates[cur];
+
+// ---------- Datakällor -> gemensamt format ----------
+// Kort: { src, id, name, number, setName, setTotal, rarity, img, imgLarge, cm:{url,updated,std:{...},rev:{...}}, tp:{url,updated,variants:[{name,market,low,mid,high}]} }
+const TP_NAMES = { normal: 'Normal', holofoil: 'Holo', reverseHolofoil: 'Reverse holo', '1stEditionHolofoil': '1st Edition holo', '1stEditionNormal': '1st Edition', unlimitedHolofoil: 'Unlimited holo', unlimited: 'Unlimited', '1stEdition': '1st Edition', reverse: 'Reverse holo', holo: 'Holo', 'reverse-holofoil': 'Reverse holo' };
+
+function fromPtcg(c) {
+  const p = c.cardmarket?.prices || {};
+  const std = { trend: num(p.trendPrice), avg: num(p.averageSellPrice), low: num(p.lowPrice), avg1: num(p.avg1), avg7: num(p.avg7), avg30: num(p.avg30) };
+  const rev = { trend: num(p.reverseHoloTrend), avg: num(p.reverseHoloSell), low: num(p.reverseHoloLow), avg1: num(p.reverseHoloAvg1), avg7: num(p.reverseHoloAvg7), avg30: num(p.reverseHoloAvg30) };
+  const tpv = Object.entries(c.tcgplayer?.prices || {}).map(([k, v]) => ({ key: k, name: TP_NAMES[k] || k, market: num(v.market), low: num(v.low), mid: num(v.mid), high: num(v.high) }));
+  return {
+    src: 'ptcg', id: c.id, name: c.name, number: c.number, setName: c.set?.name, setTotal: c.set?.printedTotal, series: c.set?.series, released: c.set?.releaseDate,
+    rarity: c.rarity, img: c.images?.small, imgLarge: c.images?.large,
+    cm: c.cardmarket ? { url: c.cardmarket.url, updated: c.cardmarket.updatedAt, std, rev } : null,
+    tp: c.tcgplayer ? { url: c.tcgplayer.url, updated: c.tcgplayer.updatedAt, variants: tpv } : null
+  };
+}
+function fromDex(c) {
+  const cm = c.pricing?.cardmarket, tp = c.pricing?.tcgplayer;
+  const g = (o, s) => ({ trend: num(o?.['trend' + s]), avg: num(o?.['avg' + s]), low: num(o?.['low' + s]), avg1: num(o?.['avg1' + s]), avg7: num(o?.['avg7' + s]), avg30: num(o?.['avg30' + s]) });
+  const tpv = tp ? Object.entries(tp).filter(([, v]) => v && typeof v === 'object').map(([k, v]) => ({ key: k, name: TP_NAMES[k] || k, market: num(v.marketPrice), low: num(v.lowPrice), mid: num(v.midPrice), high: num(v.highPrice) })) : [];
+  return {
+    src: 'dex', id: c.id, name: c.name, number: c.localId, setName: c.set?.name, setTotal: c.set?.cardCount?.official, rarity: c.rarity,
+    img: c.image ? c.image + '/low.webp' : null, imgLarge: c.image ? c.image + '/high.webp' : null,
+    cm: cm ? { url: null, updated: cm.updated, std: g(cm, ''), rev: g(cm, '-holo') } : null,
+    tp: tpv.length ? { url: null, updated: tp.updated, variants: tpv } : null
+  };
+}
+
+// Varianter som användaren kan välja: Standard och Reverse holo. Cardmarket (EUR) först, annars TCGplayer (USD).
+function variants(card) {
+  const out = [];
+  const tpStd = card.tp?.variants.find(v => !/reverse/i.test(v.key) && v.market);
+  const tpRev = card.tp?.variants.find(v => /reverse/i.test(v.key) && v.market);
+  const cmS = card.cm?.std, cmR = card.cm?.rev;
+  if (cmS?.trend || cmS?.avg || tpStd) out.push({ key: 'std', label: 'Standard', cm: cmS?.trend || cmS?.avg ? cmS : null, tp: tpStd || null });
+  if (cmR?.trend || cmR?.avg || tpRev) out.push({ key: 'rev', label: card.src === 'dex' ? 'Holo / reverse' : 'Reverse holo', cm: cmR?.trend || cmR?.avg ? cmR : null, tp: tpRev || null });
+  return out;
+}
+// Ett pris i originalvaluta för en variant: { amount, cur, source }
+function priceOf(v) {
+  if (!v) return null;
+  if (v.cm) return { amount: v.cm.trend || v.cm.avg, cur: 'EUR', source: 'Cardmarket' };
+  if (v.tp) return { amount: v.tp.market, cur: 'USD', source: 'TCGplayer' };
+  return null;
+}
+function mainSek(card) { const p = priceOf(variants(card)[0]); return p ? toSek(p.amount, p.cur) : null; }
+
+// ---------- API-anrop ----------
+function ptcgQuery(text) {
+  const words = text.replace(/[^\p{L}\p{N}\s/'.-]/gu, ' ').split(/\s+/).filter(Boolean);
+  const parts = [];
+  for (const w of words) {
+    const m = w.match(/^(\d+[a-z]?)(?:\/\d+)?$/i);
+    if (m && words.length > 1) parts.push(`number:${m[1]}`);
+    else if (/^[\p{L}\p{N}]+$/u.test(w)) parts.push(`name:${w}*`);
+    else parts.push(`name:"${w.replace(/"/g, '')}"`);
+  }
+  return parts.join(' ');
+}
+async function searchCards(text, page) {
+  try {
+    const u = `${PTCG}/cards?q=${encodeURIComponent(ptcgQuery(text))}&orderBy=-set.releaseDate&page=${page}&pageSize=${PAGE}&select=id,name,number,rarity,set,images,cardmarket,tcgplayer`;
+    const j = await getJSON(u, ptcgHeaders());
+    return { cards: (j.data || []).map(fromPtcg), more: page * PAGE < (j.totalCount || 0), total: j.totalCount, src: 'ptcg' };
+  } catch (e) {
+    // Reserv: TCGdex (namn utan nummer)
+    const name = text.replace(/\b\d+[a-z]?(\/\d+)?\b/gi, '').trim() || text;
+    const j = await getJSON(`${DEX}/cards?name=${encodeURIComponent(name)}&pagination:page=${page}&pagination:itemsPerPage=${PAGE}`);
+    const cards = (Array.isArray(j) ? j : []).map(c => ({ src: 'dex', id: c.id, name: c.name, number: c.localId, img: c.image ? c.image + '/low.webp' : null, brief: true }));
+    return { cards, more: cards.length === PAGE, src: 'dex' };
+  }
+}
+async function getCard(src, id) {
+  if (src === 'dex') return fromDex(await getJSON(`${DEX}/cards/${encodeURIComponent(id)}`));
+  const j = await getJSON(`${PTCG}/cards/${encodeURIComponent(id)}`, ptcgHeaders());
+  return fromPtcg(j.data);
+}
+async function getMany(items) {
+  const out = new Map();
+  const ptcg = [...new Set(items.filter(i => i.src === 'ptcg').map(i => i.id))];
+  for (let i = 0; i < ptcg.length; i += 40) {
+    const ids = ptcg.slice(i, i + 40);
+    const q = '(' + ids.map(id => `id:"${id}"`).join(' OR ') + ')';
+    const j = await getJSON(`${PTCG}/cards?q=${encodeURIComponent(q)}&pageSize=250&select=id,name,number,rarity,set,images,cardmarket,tcgplayer`, ptcgHeaders(), 30000);
+    for (const c of j.data || []) out.set('ptcg|' + c.id, fromPtcg(c));
+  }
+  const dex = [...new Set(items.filter(i => i.src === 'dex').map(i => i.id))];
+  for (let i = 0; i < dex.length; i += 4) {
+    await Promise.all(dex.slice(i, i + 4).map(async id => { try { out.set('dex|' + id, await getCard('dex', id)); } catch { } }));
+  }
+  return out;
+}
+
+// ---------- Prishistorik som sparas på enheten ----------
+// hist: { "src|id|variant": [{d, sek}] }  en punkt per dag
+function recordHist(key, sek) {
+  if (sek == null) return;
+  const h = load(K.hist, {}); const arr = h[key] || [];
+  const d = today(); const last = arr[arr.length - 1];
+  if (last && last.d === d) last.sek = sek; else arr.push({ d, sek });
+  h[key] = arr.slice(-400); save(K.hist, h);
+}
+const histOf = key => load(K.hist, {})[key] || [];
+
+// ---------- Samling ----------
+let col = load(K.col, []);
+const saveCol = () => save(K.col, col);
+const itemKey = i => `${i.src}|${i.id}|${i.variant}`;
+const itemSek = i => i.price ? toSek(i.price.amount, i.price.cur) : null;
+function totals() {
+  let sum = 0, cards = 0, missing = 0;
+  for (const i of col) { const s = itemSek(i); cards += i.qty; if (s == null) missing += i.qty; else sum += s * i.qty; }
+  return { sum, cards, missing, unique: col.length };
+}
+function recordTotal() {
+  if (!col.length) return;
+  const t = load(K.total, []); const d = today(); const s = Math.round(totals().sum * 100) / 100;
+  const last = t[t.length - 1];
+  if (last && last.d === d) last.sek = s; else t.push({ d, sek: s });
+  save(K.total, t.slice(-400));
+}
+function addToCol(card, vkey, qty) {
+  const v = variants(card).find(x => x.key === vkey);
+  const price = priceOf(v);
+  const ex = col.find(i => i.src === card.src && i.id === card.id && i.variant === vkey);
+  if (ex) { ex.qty += qty; ex.price = price; }
+  else col.push({ src: card.src, id: card.id, name: card.name, number: card.number, setName: card.setName, setTotal: card.setTotal, img: card.img, variant: vkey, variantLabel: v?.label || 'Standard', qty, price, added: Date.now(), updated: Date.now() });
+  saveCol(); recordTotal();
+}
+
+// ---------- Diagram ----------
+let ro;
+function lineChart(el, pts, fmt = sekFmt) {
+  if (ro) ro.disconnect();
+  const draw = () => {
+    const W = el.clientWidth, H = el.clientHeight; if (!W) return;
+    const vals = pts.map(p => p.v);
+    let lo = Math.min(...vals), hi = Math.max(...vals);
+    if (hi === lo) { hi *= 1.1; lo *= 0.9; if (!hi) hi = 1; }
+    const pad = { l: 8, r: 8, t: 26, b: 26 };
+    const x = i => pad.l + (pts.length === 1 ? (W - pad.l - pad.r) / 2 : i * (W - pad.l - pad.r) / (pts.length - 1));
+    const y = v => pad.t + (1 - (v - lo) / (hi - lo)) * (H - pad.t - pad.b);
+    const line = pts.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.v).toFixed(1)}`).join('');
+    const area = `${line}L${x(pts.length - 1)},${H - pad.b}L${x(0)},${H - pad.b}Z`;
+    const step = Math.ceil(pts.length / (W < 520 ? 4 : 7));
+    const labels = pts.map((p, i) => (i % step === 0 || i === pts.length - 1) ? `<text x="${x(i)}" y="${H - 6}" text-anchor="${i === 0 ? 'start' : i === pts.length - 1 ? 'end' : 'middle'}" font-size="12" fill="#aaa3cc">${esc(p.label)}</text>` : '').join('');
+    const li = pts.length - 1;
+    el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Prisutveckling">
+      <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffcb2f" stop-opacity=".35"/><stop offset="1" stop-color="#ffcb2f" stop-opacity="0"/></linearGradient></defs>
+      <line x1="${pad.l}" x2="${W - pad.r}" y1="${H - pad.b}" y2="${H - pad.b}" stroke="#3a3266"/>
+      <path d="${area}" fill="url(#g)"/><path d="${line}" fill="none" stroke="#ffcb2f" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+      ${pts.map((p, i) => `<circle cx="${x(i)}" cy="${y(p.v)}" r="${pts.length > 20 ? 0 : 3.5}" fill="#ffcb2f"/>`).join('')}
+      <circle cx="${x(li)}" cy="${y(pts[li].v)}" r="5" fill="#ffcb2f" stroke="#16122b" stroke-width="2"/>
+      <text x="${x(li)}" y="${Math.max(14, y(pts[li].v) - 10)}" text-anchor="end" font-size="13" font-weight="700" fill="#f4f1ff">${esc(fmt(pts[li].v))}</text>
+      ${labels}</svg>`;
+  };
+  ro = new ResizeObserver(draw); ro.observe(el); draw();
+}
+
+// ---------- Vyer ----------
+const S = { q: '', cards: [], page: 1, more: false, src: null, scroll: 0, loading: false, error: null };
+const SUGGEST = ['Charizard', 'Pikachu', 'Mewtwo', 'Umbreon', 'Gengar', 'Rayquaza'];
+
+function tileHtml(c, extra = '') {
+  const sek = c.brief ? null : mainSek(c);
+  return `<a class="tile" href="#kort/${esc(c.src)}/${encodeURIComponent(c.id)}">
+    <div class="img">${c.img ? `<img src="${esc(c.img)}" alt="${esc(c.name)}" loading="lazy">` : ''}</div>
+    <div class="nm">${esc(c.name)}</div>
+    <div class="meta">${[c.setName ? esc(c.setName) : '', c.number ? esc(c.number) + (c.setTotal ? '/' + esc(c.setTotal) : '') : ''].filter(Boolean).join(' · ')}</div>
+    ${c.brief ? '<div class="pr none">Tryck för pris</div>' : sek != null ? `<div class="pr">${sekFmt(sek)}</div>` : '<div class="pr none">Inget pris</div>'}
+    ${extra}</a>`;
+}
+
+function renderSearch() {
+  view.innerHTML = `<h1>Vad är kortet värt?</h1>
+    <form class="search" id="sf" role="search">
+      <input id="q" type="search" placeholder="Kortnamn, t.ex. Charizard 4/102" autocomplete="off" enterkeyhint="search" value="${esc(S.q)}" aria-label="Sök kort">
+      <button class="btn" type="submit">Sök</button>
+    </form>
+    <p class="hint">Sök på namnet på engelska. Lägg till kortnumret för att hitta rätt version snabbare.</p>
+    <div id="res"></div>`;
+  $('#sf').addEventListener('submit', e => { e.preventDefault(); const q = $('#q').value.trim(); if (q) runSearch(q, 1); });
+  drawResults();
+  if (S.scroll) requestAnimationFrame(() => window.scrollTo(0, S.scroll));
+}
+function drawResults() {
+  const r = $('#res'); if (!r) return;
+  if (S.loading && !S.cards.length) { r.innerHTML = `<div class="state"><div class="spin"></div>Söker…</div>`; return; }
+  if (S.error) { r.innerHTML = `<div class="state"><strong>Sökningen misslyckades</strong>Kortdatabasen svarar inte just nu. Försök igen om en stund.<div class="more"><button class="btn ghost small" id="retry">Försök igen</button></div></div>`; $('#retry').onclick = () => runSearch(S.q, 1); return; }
+  if (!S.q) { r.innerHTML = `<div class="chips">${SUGGEST.map(s => `<button class="chip" data-s="${esc(s)}">${esc(s)}</button>`).join('')}</div>`; r.querySelectorAll('.chip').forEach(b => b.onclick = () => { $('#q').value = b.dataset.s; runSearch(b.dataset.s, 1); }); return; }
+  if (!S.cards.length) { r.innerHTML = `<div class="state"><strong>Inga kort hittades</strong>Kontrollera stavningen, eller sök bara på namnet.</div>`; return; }
+  r.innerHTML = `${S.src === 'dex' ? '<p class="hint">Huvuddatabasen svarade inte, så resultaten kommer från en reservkälla.</p>' : ''}
+    <div class="grid">${S.cards.map(c => tileHtml(c)).join('')}</div>
+    ${S.more ? `<div class="more"><button class="btn ghost" id="more" ${S.loading ? 'disabled' : ''}>${S.loading ? 'Hämtar…' : 'Visa fler'}</button></div>` : ''}`;
+  const m = $('#more'); if (m) m.onclick = () => runSearch(S.q, S.page + 1);
+}
+async function runSearch(q, page) {
+  S.q = q; S.loading = true; S.error = null; if (page === 1) { S.cards = []; S.scroll = 0; }
+  drawResults();
+  try {
+    const r = await searchCards(q, page);
+    if (S.q !== q) return;
+    S.cards = page === 1 ? r.cards : S.cards.concat(r.cards); S.page = page; S.more = r.more; S.src = r.src;
+  } catch { if (page === 1) S.error = true; else toast('Kunde inte hämta fler kort'); }
+  S.loading = false; drawResults();
+}
+
+let cur = null; // kortet som visas
+async function renderCard(src, id) {
+  const cached = S.cards.find(c => c.src === src && c.id === id && !c.brief) || null;
+  cur = cached;
+  if (cached) drawCard(cached);
+  else view.innerHTML = `<button class="back" onclick="history.back()">‹ Tillbaka</button><div class="state"><div class="spin"></div>Hämtar kortet…</div>`;
+  try {
+    const c = await getCard(src, id);
+    if (location.hash !== `#kort/${src}/${encodeURIComponent(id)}`) return;
+    cur = c; drawCard(c);
+  } catch {
+    if (!cached) view.innerHTML = `<button class="back" onclick="history.back()">‹ Tillbaka</button><div class="state"><strong>Kunde inte hämta kortet</strong>Kortdatabasen svarar inte just nu.<div class="more"><button class="btn ghost small" id="retry">Försök igen</button></div></div>`;
+    const b = $('#retry'); if (b) b.onclick = () => renderCard(src, id);
+  }
+}
+function drawCard(c, vkey) {
+  const vs = variants(c);
+  const v = vs.find(x => x.key === vkey) || vs[0];
+  const p = priceOf(v); const sek = p ? toSek(p.amount, p.cur) : null;
+  const hk = `${c.src}|${c.id}|${v?.key || 'std'}`;
+  if (sek != null) recordHist(hk, sek);
+  // uppdatera priset i samlingen om kortet finns där
+  let touched = false;
+  for (const i of col) if (i.src === c.src && i.id === c.id) { const iv = vs.find(x => x.key === i.variant); const ip = priceOf(iv); if (ip) { i.price = ip; i.updated = Date.now(); touched = true; recordHist(itemKey(i), toSek(ip.amount, ip.cur)); } }
+  if (touched) { saveCol(); recordTotal(); }
+  const owned = col.filter(i => i.src === c.src && i.id === c.id).reduce((a, i) => a + i.qty, 0);
+  const tpAlt = v?.cm && v?.tp?.market ? `TCGplayer (USA): ${sekFmt(toSek(v.tp.market, 'USD'))} · ${curFmt(v.tp.market, 'USD')}` : '';
+  const ch = v?.cm ? pct(v.cm.trend, v.cm.avg30) : null;
+  const hist = histOf(hk);
+  const mk = v?.cm ? [['30 d snitt', v.cm.avg30], ['7 d snitt', v.cm.avg7], ['1 d snitt', v.cm.avg1], ['Trend nu', v.cm.trend]].filter(a => a[1]).map(([label, e]) => ({ label, v: toSek(e, 'EUR') })) : [];
+  const upd = (c.cm?.updated || c.tp?.updated || '').slice(0, 10).replace(/\//g, '-');
+  let qty = 1;
+
+  view.innerHTML = `<button class="back" id="bk">‹ Tillbaka</button>
+  <div class="card">
+    <div class="pic">${c.imgLarge || c.img ? `<img src="${esc(c.imgLarge || c.img)}" alt="${esc(c.name)}">` : ''}</div>
+    <div>
+      <h1>${esc(c.name)}</h1>
+      <p class="sub">${esc(c.setName || '')}${c.number ? ' · ' + esc(c.number) + (c.setTotal ? '/' + esc(c.setTotal) : '') : ''}${c.rarity ? ' · ' + esc(c.rarity) : ''}</p>
+      <div class="value">
+        <div class="lbl">Marknadsvärde${p ? ' · ' + esc(p.source) : ''}</div>
+        <div class="big">${sekFmt(sek)}</div>
+        <div class="alt">${p ? `${curFmt(p.amount, p.cur)} ${chgHtml(ch)}${ch != null ? ' mot 30 dagars snitt' : ''}` : 'Det finns inget pris för det här kortet ännu.'}</div>
+        ${tpAlt ? `<div class="alt">${tpAlt}</div>` : ''}
+        ${vs.length > 1 ? `<div class="seg" role="group" aria-label="Variant">${vs.map(x => `<button data-v="${x.key}" aria-pressed="${x.key === v.key}">${esc(x.label)}</button>`).join('')}</div>` : ''}
+        ${mk.length > 1 || hist.length > 1 ? `
+          <div class="seg" role="group" aria-label="Diagram" id="cm">
+            ${mk.length > 1 ? `<button data-c="mk" aria-pressed="true">Marknadssnitt</button>` : ''}
+            ${hist.length > 1 ? `<button data-c="h" aria-pressed="${mk.length > 1 ? 'false' : 'true'}">Min historik (${hist.length} dagar)</button>` : ''}
+          </div>
+          <div class="fig" id="fig"></div><div class="figcap" id="cap"></div>` : ''}
+      </div>
+
+      <div class="panel">
+        <h2>Lägg till i samlingen</h2>
+        ${owned ? `<p class="note" style="margin-top:6px">Du har ${owned} st i samlingen.</p>` : ''}
+        <div class="add">
+          <div class="stepper"><button id="mi" aria-label="Färre">−</button><span id="qn">1</span><button id="pl" aria-label="Fler">+</button></div>
+          ${vs.length > 1 ? `<select id="vsel" aria-label="Variant">${vs.map(x => `<option value="${x.key}" ${x.key === v.key ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}</select>` : ''}
+          <button class="btn small" id="add">Lägg till</button>
+        </div>
+      </div>
+
+      ${v?.cm || c.tp?.variants?.length ? `<div class="panel"><h2>Alla priser</h2>
+        <table><thead><tr><th>Källa</th><th class="n">Pris</th><th class="n">I kronor</th></tr></thead><tbody>
+        ${v?.cm ? [['Cardmarket trend', v.cm.trend], ['Cardmarket snitt', v.cm.avg], ['Cardmarket lägsta', v.cm.low]].filter(a => a[1]).map(([n, e]) => `<tr><td>${n}</td><td class="n">${curFmt(e, 'EUR')}</td><td class="n">${sekFmt(toSek(e, 'EUR'))}</td></tr>`).join('') : ''}
+        ${(c.tp?.variants || []).filter(t => t.market).map(t => `<tr><td>TCGplayer ${esc(t.name)}</td><td class="n">${curFmt(t.market, 'USD')}</td><td class="n">${sekFmt(toSek(t.market, 'USD'))}</td></tr>`).join('')}
+        </tbody></table>
+        <div class="links">${c.cm?.url ? `<a href="${esc(c.cm.url)}" target="_blank" rel="noopener">Öppna på Cardmarket ↗</a>` : ''}${c.tp?.url ? `<a href="${esc(c.tp.url)}" target="_blank" rel="noopener">Öppna på TCGplayer ↗</a>` : ''}</div>
+        <p class="note">Priser från ${c.src === 'dex' ? 'TCGdex' : 'Pokémon TCG API'}${upd ? `, uppdaterade ${esc(upd)}` : ''}. Euro och dollar räknas om till kronor med dagens kurs. Cardmarket skiljer inte på 1st Edition och Unlimited.</p>
+      </div>` : ''}
+    </div>
+  </div>`;
+
+  $('#bk').onclick = () => history.length > 1 ? history.back() : (location.hash = '#sok');
+  view.querySelectorAll('[data-v]').forEach(b => b.onclick = () => drawCard(c, b.dataset.v));
+  $('#mi').onclick = () => { qty = Math.max(1, qty - 1); $('#qn').textContent = qty; };
+  $('#pl').onclick = () => { qty = Math.min(999, qty + 1); $('#qn').textContent = qty; };
+  $('#add').onclick = () => { if (!vs.length) { toast('Kortet saknar pris men läggs till ändå'); } const vk = $('#vsel')?.value || v?.key || 'std'; addToCol(c, vk, qty); toast(`${qty} st ${c.name} tillagt`); drawCard(c, v?.key); };
+
+  const showChart = which => {
+    const f = $('#fig'); if (!f) return;
+    view.querySelectorAll('[data-c]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.c === which)));
+    if (which === 'h') { lineChart(f, hist.map(h => ({ label: h.d.slice(5).replace('-', '/'), v: h.sek }))); $('#cap').textContent = 'Värdet varje dag du har tittat på kortet eller uppdaterat samlingen, sparat på den här enheten.'; }
+    else { lineChart(f, mk); $('#cap').textContent = 'Cardmarkets snittpris för sålda kort de senaste 30, 7 och 1 dagarna jämfört med trendpriset nu.'; }
+  };
+  view.querySelectorAll('[data-c]').forEach(b => b.onclick = () => showChart(b.dataset.c));
+  if (mk.length > 1) showChart('mk'); else if (hist.length > 1) showChart('h');
+}
+
+let sortBy = load('kk.sort', 'value');
+function renderCollection() {
+  const t = totals(); const th = load(K.total, []);
+  const prev = th.length > 1 ? th[th.length - 2] : null;
+  const ch = prev ? pct(t.sum, prev.sek) : null;
+  const sorted = [...col].sort((a, b) => sortBy === 'name' ? a.name.localeCompare(b.name, 'sv') : sortBy === 'new' ? b.added - a.added : ((itemSek(b) || 0) * b.qty) - ((itemSek(a) || 0) * a.qty));
+  const lastUpd = col.length ? Math.min(...col.map(i => i.updated || 0)) : 0;
+  view.innerHTML = `<h1>Min samling</h1>
+    ${col.length ? `<div class="total">
+      <div class="lbl" style="color:var(--mute);font-size:14px">Totalt värde</div>
+      <div class="big">${sekFmt(t.sum)}</div>
+      <div class="row"><span>${t.cards} kort</span><span>${t.unique} olika</span>${ch != null ? `<span>${chgHtml(ch)} sedan ${esc(prev.d)}</span>` : ''}${t.missing ? `<span>${t.missing} utan pris</span>` : ''}</div>
+      ${th.length > 1 ? `<div class="fig" id="tfig"></div>` : ''}
+      <div class="tools"><button class="btn small" id="ref">Uppdatera priser</button><button class="btn ghost small" id="bak">Säkerhetskopia</button></div>
+      ${lastUpd ? `<p class="note">Äldsta priset hämtades ${esc(new Date(lastUpd).toLocaleString('sv-SE', { dateStyle: 'short', timeStyle: 'short' }))}.</p>` : ''}
+    </div>
+    <div class="sortbar"><h2>${col.length} kort</h2>
+      <select id="sort" aria-label="Sortera"><option value="value">Högst värde</option><option value="name">Namn</option><option value="new">Senast tillagda</option></select></div>
+    <div class="grid">${sorted.map(i => {
+      const s = itemSek(i);
+      return `<div class="tile"><a href="#kort/${esc(i.src)}/${encodeURIComponent(i.id)}" style="display:block;text-decoration:none">
+        <div class="img">${i.img ? `<img src="${esc(i.img)}" alt="${esc(i.name)}" loading="lazy">` : ''}</div>
+        <div class="nm">${esc(i.name)}</div>
+        <div class="meta">${esc(i.variantLabel)} · ${esc(i.setName || '')}</div>
+        <div class="pr ${s == null ? 'none' : ''}">${s == null ? 'Inget pris' : sekFmt(s * i.qty)} ${i.qty > 1 ? `<span class="qty">${i.qty} × ${sekFmt(s)}</span>` : ''}</div></a>
+        <div class="add" style="margin-top:6px" data-k="${esc(itemKey(i))}">
+          <div class="stepper"><button data-a="-" aria-label="En färre">−</button><span>${i.qty}</span><button data-a="+" aria-label="En till">+</button></div>
+        </div></div>`;
+    }).join('')}</div>` : `<div class="state"><strong>Samlingen är tom</strong>Sök upp ett kort och tryck på Lägg till, så räknas värdet ihop här.<div class="more"><a class="btn" href="#sok" style="display:inline-flex;align-items:center;text-decoration:none">Sök kort</a></div>
+      <div class="more"><button class="btn ghost small" id="bak">Återställ säkerhetskopia</button></div></div>`}
+    <dialog id="dlg"></dialog>`;
+  const s = $('#sort'); if (s) { s.value = sortBy; s.onchange = () => { sortBy = s.value; save('kk.sort', sortBy); renderCollection(); }; }
+  const tf = $('#tfig'); if (tf) lineChart(tf, th.map(h => ({ label: h.d.slice(5).replace('-', '/'), v: h.sek })));
+  const r = $('#ref'); if (r) r.onclick = refreshAll;
+  $('#bak').onclick = backupDialog;
+  view.querySelectorAll('[data-k]').forEach(el => el.addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    const it = col.find(i => itemKey(i) === el.dataset.k); if (!it) return;
+    if (b.dataset.a === '+') it.qty++;
+    else if (it.qty > 1) it.qty--;
+    else { removeItem(it); return; }
+    saveCol(); recordTotal(); renderCollection();
+  }));
+}
+function removeItem(it) {
+  const idx = col.indexOf(it); col.splice(idx, 1); saveCol(); recordTotal(); renderCollection();
+  toastUndo(`${it.name} borttaget`, () => { col.splice(idx, 0, it); saveCol(); recordTotal(); renderCollection(); });
+}
+function toastUndo(msg, undo) {
+  const t = $('#toast'); t.innerHTML = `${esc(msg)} <button style="margin-left:10px;background:none;border:0;font-weight:800;text-decoration:underline;cursor:pointer;color:inherit;pointer-events:auto">Ångra</button>`;
+  t.style.pointerEvents = 'auto'; t.classList.add('on'); clearTimeout(toastT);
+  t.querySelector('button').onclick = () => { undo(); t.classList.remove('on'); t.style.pointerEvents = ''; };
+  toastT = setTimeout(() => { t.classList.remove('on'); t.style.pointerEvents = ''; }, 5000);
+}
+async function refreshAll() {
+  const b = $('#ref'); if (b) { b.disabled = true; b.textContent = 'Uppdaterar…'; }
+  try {
+    const m = await getMany(col);
+    let n = 0;
+    for (const i of col) {
+      const c = m.get(i.src + '|' + i.id); if (!c) continue;
+      const p = priceOf(variants(c).find(x => x.key === i.variant));
+      if (p) { i.price = p; n++; recordHist(itemKey(i), toSek(p.amount, p.cur)); }
+      i.updated = Date.now(); if (c.img) i.img = c.img;
+    }
+    saveCol(); recordTotal(); toast(`${n} priser uppdaterade`);
+  } catch { toast('Kunde inte nå kortdatabasen, försök igen senare'); }
+  if (location.hash === '#samling') renderCollection();
+}
+function backupDialog() {
+  const d = $('#dlg');
+  const data = JSON.stringify({ app: 'kortkoll', v: 1, collection: col, hist: load(K.hist, {}), total: load(K.total, []) });
+  d.innerHTML = `<h2>Säkerhetskopia</h2>
+    <p class="note">Samlingen sparas bara i den här webbläsaren. Spara en kopia ibland, eller flytta samlingen till en annan enhet genom att kopiera texten och klistra in den där.</p>
+    <textarea id="bt" aria-label="Säkerhetskopia">${esc(data)}</textarea>
+    <div class="tools"><button class="btn small" id="cp">Kopiera</button><button class="btn ghost small" id="dl">Ladda ner fil</button><button class="btn ghost small" id="im">Återställ från texten</button><button class="btn ghost small" id="cl">Stäng</button></div>`;
+  d.showModal();
+  $('#cl').onclick = () => d.close();
+  $('#cp').onclick = async () => { try { await navigator.clipboard.writeText($('#bt').value); toast('Kopierat'); } catch { $('#bt').select(); toast('Markerat, kopiera manuellt'); } };
+  $('#dl').onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data], { type: 'application/json' })); a.download = `kortkoll-${today()}.json`; a.click(); };
+  $('#im').onclick = () => {
+    try {
+      const j = JSON.parse($('#bt').value);
+      if (!Array.isArray(j.collection)) throw 0;
+      col = j.collection.filter(i => i && i.id && i.src && i.qty > 0); saveCol();
+      if (j.hist) save(K.hist, j.hist); if (Array.isArray(j.total)) save(K.total, j.total);
+      d.close(); toast(`${col.length} kort återställda`); renderCollection();
+    } catch { toast('Texten är ingen giltig säkerhetskopia'); }
+  };
+}
+
+// ---------- Routning ----------
+function route() {
+  const h = location.hash || '#sok';
+  const tab = h.startsWith('#samling') ? 'samling' : 'sok';
+  document.querySelectorAll('.tabs a').forEach(a => { if (a.dataset.tab === tab) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+  if (ro) { ro.disconnect(); ro = null; }
+  const m = h.match(/^#kort\/(ptcg|dex)\/(.+)$/);
+  if (m) { window.scrollTo(0, 0); renderCard(m[1], decodeURIComponent(m[2])); return; }
+  if (tab === 'samling') { window.scrollTo(0, 0); renderCollection(); return; }
+  renderSearch();
+}
+window.addEventListener('scroll', () => { if ((location.hash || '#sok') === '#sok') S.scroll = window.scrollY; }, { passive: true });
+window.addEventListener('hashchange', route);
+
+loadRates().then(() => { route(); recordTotal(); });
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
+})();
