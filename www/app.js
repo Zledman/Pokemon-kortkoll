@@ -235,25 +235,32 @@ function renderSearch() {
       <input id="q" type="search" placeholder="Kortnamn, t.ex. Charizard 4/102" autocomplete="off" enterkeyhint="search" value="${esc(S.q)}" aria-label="Sök kort">
       <button class="btn" type="submit">Sök</button>
     </form>
-    <p class="hint">Sök på namnet på engelska. Lägg till kortnumret för att hitta rätt version snabbare.</p>
+    <label class="btn ghost scan" for="cam">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
+      Skanna kort med kameran
+    </label>
+    <input id="cam" type="file" accept="image/*" capture="environment" hidden>
+    <p class="hint">Sök på namnet på engelska och lägg gärna till kortnumret. Vid skanning: håll kortet rakt, fyll bilden och undvik reflexer.</p>
     <div id="res"></div>`;
   $('#sf').addEventListener('submit', e => { e.preventDefault(); const q = $('#q').value.trim(); if (q) runSearch(q, 1); });
+  $('#cam').addEventListener('change', e => { const f = e.target.files?.[0]; e.target.value = ''; if (f) runScan(f); });
   drawResults();
   if (S.scroll) requestAnimationFrame(() => window.scrollTo(0, S.scroll));
 }
 function drawResults() {
   const r = $('#res'); if (!r) return;
-  if (S.loading && !S.cards.length) { r.innerHTML = `<div class="state"><div class="spin"></div>Söker…</div>`; return; }
+  if (S.loading && !S.cards.length) { r.innerHTML = `<div class="state"><div class="spin"></div><span id="lmsg">${esc(S.loadMsg || 'Söker…')}</span></div>`; return; }
+  if (S.scanErr) { r.innerHTML = `<div class="state"><strong>Kunde inte läsa kortet</strong>${esc(S.scanErr)}</div>`; return; }
   if (S.error) { r.innerHTML = `<div class="state"><strong>Sökningen misslyckades</strong>Kortdatabasen svarar inte just nu. Försök igen om en stund.<div class="more"><button class="btn ghost small" id="retry">Försök igen</button></div></div>`; $('#retry').onclick = () => runSearch(S.q, 1); return; }
   if (!S.q) { r.innerHTML = `<div class="chips">${SUGGEST.map(s => `<button class="chip" data-s="${esc(s)}">${esc(s)}</button>`).join('')}</div>`; r.querySelectorAll('.chip').forEach(b => b.onclick = () => { $('#q').value = b.dataset.s; runSearch(b.dataset.s, 1); }); return; }
   if (!S.cards.length) { r.innerHTML = `<div class="state"><strong>Inga kort hittades</strong>Kontrollera stavningen, eller sök bara på namnet.</div>`; return; }
-  r.innerHTML = `${S.src === 'dex' ? '<p class="hint">Huvuddatabasen svarade inte, så resultaten kommer från en reservkälla.</p>' : ''}
+  r.innerHTML = `${S.scanNote ? `<p class="hint">${esc(S.scanNote)}</p>` : ''}${S.src === 'dex' ? '<p class="hint">Huvuddatabasen svarade inte, så resultaten kommer från en reservkälla.</p>' : ''}
     <div class="grid">${S.cards.map(c => tileHtml(c)).join('')}</div>
     ${S.more ? `<div class="more"><button class="btn ghost" id="more" ${S.loading ? 'disabled' : ''}>${S.loading ? 'Hämtar…' : 'Visa fler'}</button></div>` : ''}`;
   const m = $('#more'); if (m) m.onclick = () => runSearch(S.q, S.page + 1);
 }
 async function runSearch(q, page) {
-  S.q = q; S.loading = true; S.error = null; if (page === 1) { S.cards = []; S.scroll = 0; }
+  S.q = q; S.loading = true; S.error = null; S.loadMsg = ''; if (page === 1) { S.cards = []; S.scroll = 0; S.scanNote = ''; S.scanErr = ''; }
   drawResults();
   try {
     const r = await searchCards(q, page);
@@ -442,6 +449,117 @@ function backupDialog() {
       d.close(); toast(`${col.length} kort återställda`); renderCollection();
     } catch { toast('Texten är ingen giltig säkerhetskopia'); }
   };
+}
+
+// ---------- Skanna kort med kameran (textigenkänning i telefonen med Tesseract.js) ----------
+const abs = p => new URL(p, location.href).href;
+let ocr = null, ocrProgress = () => { };
+function loadScript(src) { return new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = no; document.head.appendChild(s); }); }
+async function getOcr() {
+  if (!window.Tesseract) await loadScript('vendor/tesseract/tesseract.min.js');
+  if (!ocr) ocr = await Tesseract.createWorker('eng', 1, {
+    workerPath: abs('vendor/tesseract/worker.min.js'), corePath: abs('vendor/tesseract/core'), langPath: abs('vendor/tesseract/lang'),
+    logger: m => ocrProgress(m)
+  });
+  return ocr;
+}
+async function loadImage(file) {
+  try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); }
+  catch { return await new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = URL.createObjectURL(file); }); }
+}
+// Ritar (en del av) bilden i gråskala med högre kontrast
+function prep(img, sx, sy, sw, sh, maxSide) {
+  const k = Math.min(1, maxSide / Math.max(sw, sh)) || 1;
+  const c = document.createElement('canvas'); c.width = Math.round(sw * k); c.height = Math.round(sh * k);
+  const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(img, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  const d = g.getImageData(0, 0, c.width, c.height), a = d.data;
+  let lo = 255, hi = 0; const L = new Uint8ClampedArray(a.length / 4);
+  for (let i = 0; i < L.length; i++) { const v = 0.299 * a[i * 4] + 0.587 * a[i * 4 + 1] + 0.114 * a[i * 4 + 2]; L[i] = v; if (v < lo) lo = v; if (v > hi) hi = v; }
+  const span = Math.max(1, hi - lo);
+  for (let i = 0; i < L.length; i++) { const v = (L[i] - lo) * 255 / span; a[i * 4] = a[i * 4 + 1] = a[i * 4 + 2] = v; }
+  g.putImageData(d, 0, 0); return c;
+}
+const fixDigits = t => t.replace(/(\d)[Oo]|[Oo](?=\d)/g, (m, d) => d ? d + '0' : '0').replace(/(\d)[lI|]|[lI|](?=\d)/g, (m, d) => d ? d + '1' : '1');
+function findNumber(text) {
+  const t = fixDigits(text);
+  const m = t.match(/\b([A-Z]{0,3}\d{1,3})\s*\/\s*([A-Z]{0,3}\d{2,3})\b/i);
+  if (!m) return null;
+  const n = /^\d+$/.test(m[1]) ? String(parseInt(m[1], 10)) : m[1].toUpperCase();
+  const tot = /^\d+$/.test(m[2]) ? String(parseInt(m[2], 10)) : null;
+  return { num: n, total: tot, raw: `${m[1]}/${m[2]}` };
+}
+const STOP = new Set(['basic', 'stage', 'pokemon', 'pokémon', 'evolves', 'from', 'trainer', 'item', 'supporter', 'stadium', 'energy', 'tool', 'put', 'this', 'card', 'onto', 'the', 'and', 'your', 'hp', 'weakness', 'resistance', 'retreat', 'illus', 'nintendo', 'creatures', 'game', 'freak', 'length', 'weight', 'ability', 'rule']);
+function guessName(lines) {
+  for (const raw of lines) {
+    const words = raw.replace(/[^\p{L}'’.\- ]/gu, ' ').split(/\s+/).filter(w => w.length >= 3 && !STOP.has(w.toLowerCase()) && /^\p{Lu}/u.test(w));
+    if (words.length && words.some(w => w.length >= 4)) return words.slice(0, 3).join(' ');
+  }
+  return '';
+}
+const norm = t => t.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9 ]/g, ' ');
+function nameScore(card, text) {
+  const words = norm(card.name).split(/\s+/).filter(w => w.length >= 3);
+  return words.length ? words.filter(w => text.includes(w)).length / words.length : 0;
+}
+async function runScan(file) {
+  S.q = ''; S.cards = []; S.error = null; S.scanErr = ''; S.scanNote = ''; S.more = false; S.loading = true; S.loadMsg = 'Läser in bilden…';
+  drawResults();
+  const say = m => { S.loadMsg = m; const el = $('#lmsg'); if (el) el.textContent = m; };
+  try {
+    const img = await loadImage(file);
+    const W = img.width, H = img.height;
+    say('Startar textigenkänning… (första gången laddas ca 3 MB)');
+    ocrProgress = m => { if (m.status === 'recognizing text') say(`Läser texten… ${Math.round(m.progress * 100)} %`); };
+    const w = await getOcr();
+    await w.setParameters({ tessedit_pageseg_mode: '3' });
+    const full = await w.recognize(prep(img, 0, 0, W, H, 1600));
+    const fullText = full.data.text || '';
+    let info = findNumber(fullText);
+    if (!info) {
+      // Kortnumret är litet och sitter längst ner: läs nedre delen förstorad
+      say('Letar efter kortnumret…');
+      await w.setParameters({ tessedit_pageseg_mode: '11' });
+      const portrait = H >= W;
+      const crop = portrait ? [0, H * 0.6, W, H * 0.4] : [0, 0, W, H];
+      const c = prep(img, ...crop, 2400);
+      const bottom = await w.recognize(c);
+      info = findNumber(bottom.data.text || '');
+      await w.setParameters({ tessedit_pageseg_mode: '3' });
+    }
+    const lines = fullText.split('\n').map(l => l.trim()).filter(Boolean);
+    const name = guessName(lines);
+    const text = norm(fullText);
+    if (!info && !name) throw new Error('Jag hittade varken namn eller kortnummer i bilden. Prova igen med kortet närmare kameran och utan reflexer, eller sök på namnet.');
+    say('Söker efter kortet…');
+    let cards = [];
+    if (info?.total) {
+      try {
+        const q = `number:"${info.num}" (set.printedTotal:${info.total} OR set.total:${info.total})`;
+        const j = await getJSON(`${PTCG}/cards?q=${encodeURIComponent(q)}&pageSize=60&select=id,name,number,rarity,set,images,cardmarket,tcgplayer`, ptcgHeaders());
+        cards = (j.data || []).map(fromPtcg); S.src = 'ptcg';
+      } catch { }
+    }
+    if (cards.length) {
+      cards.forEach(c => c._s = nameScore(c, text));
+      cards.sort((a, b) => b._s - a._s);
+      const best = cards.filter(c => c._s > 0);
+      if (best.length) cards = best;
+    } else if (name) {
+      const r = await searchCards(info ? `${name} ${info.num}` : name, 1);
+      cards = r.cards; S.src = r.src;
+      if (!cards.length && info) { const r2 = await searchCards(name, 1); cards = r2.cards; S.src = r2.src; }
+    }
+    S.q = [cards[0]?._s > 0 ? cards[0].name : name, info ? info.raw : ''].filter(Boolean).join(' ');
+    S.cards = cards; S.page = 1; S.more = false;
+    S.scanNote = `Läste av: ${[name && `"${name}"`, info && info.raw].filter(Boolean).join(' och ')}. ${cards.length > 1 ? 'Välj rätt kort nedan.' : cards.length ? '' : ''}`;
+    if (!cards.length) S.scanErr = `Läste av ${[name && `"${name}"`, info && info.raw].filter(Boolean).join(' och ')}, men hittade inget kort som matchar. Rätta texten i sökfältet och tryck Sök.`;
+  } catch (e) {
+    S.scanErr = e?.message && !/^HTTP|Failed|NetworkError|abort/i.test(e.message) ? e.message : 'Något gick fel vid skanningen. Försök igen.';
+  }
+  S.loading = false; S.loadMsg = '';
+  const qi = $('#q'); if (qi) qi.value = S.q;
+  drawResults();
+  if (S.cards.length === 1) location.hash = `#kort/${S.cards[0].src}/${encodeURIComponent(S.cards[0].id)}`;
 }
 
 // ---------- Routning ----------

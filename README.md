@@ -5,6 +5,7 @@ Webbapp (PWA) som visar vad Pokémonkort är värda i kronor, med en samling som
 - **Priser:** [Pokémon TCG API](https://pokemontcg.io) (Cardmarket i EUR och TCGplayer i USD). Om den inte svarar används [TCGdex](https://tcgdex.dev) som reserv.
 - **Växelkurs:** [Frankfurter](https://frankfurter.dev) (ECB-kurser), hämtas högst var 12:e timme.
 - **Samlingen** sparas i webbläsarens localStorage på enheten. Använd *Säkerhetskopia* för att flytta den.
+- **Skanna kort:** kameraknappen tar en bild, [Tesseract.js](https://github.com/naptha/tesseract.js) läser namn och kortnummer direkt i telefonen (filerna ligger i `www/vendor/tesseract/`), och appen söker på nummer + setstorlek.
 - **Prishistorik:** Cardmarkets snitt för 30/7/1 dagar, plus en egen historik som byggs upp varje dag du öppnar kortet eller uppdaterar samlingen.
 
 ## Struktur
