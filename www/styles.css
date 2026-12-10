@@ -118,3 +118,19 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 textarea{width:100%;min-height:140px;border-radius:12px;border:1px solid var(--line);background:var(--bg);padding:10px;font:13px/1.4 ui-monospace,monospace}
 
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation-duration:2s!important}}
+
+/* Live-skanner */
+.scanner{position:fixed;inset:0;z-index:20;background:#000}
+.scanner video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.guide{position:absolute;left:50%;top:46%;transform:translate(-50%,-50%);width:min(78vw,calc(62vh*63/88));aspect-ratio:63/88;border-radius:18px;box-shadow:0 0 0 100vmax rgba(0,0,0,.45)}
+.guide i{position:absolute;width:34px;height:34px;border:4px solid var(--gold)}
+.guide i:nth-child(1){left:-2px;top:-2px;border-right:0;border-bottom:0;border-top-left-radius:18px}
+.guide i:nth-child(2){right:-2px;top:-2px;border-left:0;border-bottom:0;border-top-right-radius:18px}
+.guide i:nth-child(3){left:-2px;bottom:-2px;border-right:0;border-top:0;border-bottom-left-radius:18px}
+.guide i:nth-child(4){right:-2px;bottom:-2px;border-left:0;border-top:0;border-bottom-right-radius:18px}
+.stop{position:absolute;top:calc(12px + var(--safe-t));right:14px}
+.sbot{position:absolute;left:0;right:0;bottom:0;padding:16px 20px calc(22px + var(--safe-b));text-align:center;color:#fff;background:linear-gradient(transparent,rgba(0,0,0,.75) 40%)}
+.sbot p{margin:0 0 6px;font-weight:600;font-size:17px;text-wrap:balance}
+.sbot .sread{font-weight:500;font-size:14px;color:#d8d3f0;min-height:1.4em}
+.sbot label{display:inline-flex;align-items:center;margin-top:6px}
+.sbot label[hidden]{display:none}

@@ -1,5 +1,5 @@
 // Service worker: appen startar även utan nät, och kortbilder sparas för snabbare laddning.
-const V = 'kortkoll-v2';
+const V = 'kortkoll-v3';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(V).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', e => {

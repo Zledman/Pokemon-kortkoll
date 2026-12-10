@@ -235,15 +235,16 @@ function renderSearch() {
       <input id="q" type="search" placeholder="Kortnamn, t.ex. Charizard 4/102" autocomplete="off" enterkeyhint="search" value="${esc(S.q)}" aria-label="Sök kort">
       <button class="btn" type="submit">Sök</button>
     </form>
-    <label class="btn ghost scan" for="cam">
+    <button class="btn ghost scan" id="scanbtn" type="button">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
       Skanna kort med kameran
-    </label>
+    </button>
     <input id="cam" type="file" accept="image/*" capture="environment" hidden>
-    <p class="hint">Sök på namnet på engelska och lägg gärna till kortnumret. Vid skanning: håll kortet rakt, fyll bilden och undvik reflexer.</p>
+    <p class="hint">Sök på namnet på engelska och lägg gärna till kortnumret, t.ex. Charizard 4/102.</p>
     <div id="res"></div>`;
   $('#sf').addEventListener('submit', e => { e.preventDefault(); const q = $('#q').value.trim(); if (q) runSearch(q, 1); });
   $('#cam').addEventListener('change', e => { const f = e.target.files?.[0]; e.target.value = ''; if (f) runScan(f); });
+  $('#scanbtn').addEventListener('click', openScanner);
   drawResults();
   if (S.scroll) requestAnimationFrame(() => window.scrollTo(0, S.scroll));
 }
@@ -482,7 +483,7 @@ function prep(img, sx, sy, sw, sh, maxSide) {
 const fixDigits = t => t.replace(/(\d)[Oo]|[Oo](?=\d)/g, (m, d) => d ? d + '0' : '0').replace(/(\d)[lI|]|[lI|](?=\d)/g, (m, d) => d ? d + '1' : '1');
 function findNumber(text) {
   const t = fixDigits(text);
-  const m = t.match(/\b([A-Z]{0,3}\d{1,3})\s*\/\s*([A-Z]{0,3}\d{2,3})\b/i);
+  const m = t.match(/(?:^|[^0-9])((?:TG|GG|SV|RC)?\d{1,3})\s*[\/|]\s*((?:TG|GG|SV|RC)?\d{2,3})(?![0-9])/i);
   if (!m) return null;
   const n = /^\d+$/.test(m[1]) ? String(parseInt(m[1], 10)) : m[1].toUpperCase();
   const tot = /^\d+$/.test(m[2]) ? String(parseInt(m[2], 10)) : null;
@@ -561,6 +562,149 @@ async function runScan(file) {
   drawResults();
   if (S.cards.length === 1) location.hash = `#kort/${S.cards[0].src}/${encodeURIComponent(S.cards[0].id)}`;
 }
+
+// ---------- Live-skanning: kameran är igång och appen går vidare själv när kortet känns igen ----------
+function lev(a, b) {
+  if (a === b) return 0; if (!a.length) return b.length; if (!b.length) return a.length;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length];
+}
+// Hur väl ett kortnamn finns i den avlästa texten (0–1), tål felstavningar
+function nameSim(cardName, ocrText) {
+  const cn = norm(cardName).replace(/\s+/g, ' ').trim(); const words = norm(ocrText).split(/\s+/).filter(Boolean);
+  if (!cn || !words.length) return 0;
+  const n = cn.split(' ').length; let best = 0;
+  for (let k = Math.max(1, n - 1); k <= n + 1; k++) for (let i = 0; i + k <= words.length; i++) {
+    const w = words.slice(i, i + k).join(' ');
+    best = Math.max(best, 1 - lev(cn, w) / Math.max(cn.length, w.length), 1 - lev(cn.replace(/ /g, ''), w.replace(/ /g, '')) / Math.max(cn.length, w.length));
+  }
+  return best;
+}
+function cropTo(src, x, y, w, h, targetW) {
+  const k = targetW / w; const c = document.createElement('canvas'); c.width = Math.round(w * k); c.height = Math.round(h * k);
+  const g = c.getContext('2d', { willReadFrequently: true }); g.imageSmoothingQuality = 'high'; g.drawImage(src, x, y, w, h, 0, 0, c.width, c.height);
+  const d = g.getImageData(0, 0, c.width, c.height), a = d.data; let lo = 255, hi = 0; const L = new Float32Array(a.length / 4);
+  for (let i = 0; i < L.length; i++) { const v = 0.299 * a[i * 4] + 0.587 * a[i * 4 + 1] + 0.114 * a[i * 4 + 2]; L[i] = v; if (v < lo) lo = v; if (v > hi) hi = v; }
+  const span = Math.max(1, hi - lo); for (let i = 0; i < L.length; i++) { const v = (L[i] - lo) * 255 / span; a[i * 4] = a[i * 4 + 1] = a[i * 4 + 2] = v; }
+  g.putImageData(d, 0, 0); return c;
+}
+const qCache = new Map();
+async function ptcgFind(q) {
+  if (qCache.has(q)) return qCache.get(q);
+  const j = await getJSON(`${PTCG}/cards?q=${encodeURIComponent(q)}&pageSize=100&select=id,name,number,rarity,set,images,cardmarket,tcgplayer`, ptcgHeaders());
+  const r = (j.data || []).map(fromPtcg); qCache.set(q, r); return r;
+}
+// Det första ordet i namnraden som ser ut som ett namn
+function nameWord(t) {
+  return (t.replace(/[^\p{L}'’.\- ]/gu, ' ').split(/\s+/).find(w => w.length >= 4 && !STOP.has(w.toLowerCase()) && lev(w.toLowerCase(), 'basic') > 1 && lev(w.toLowerCase(), 'stage') > 1) || '');
+}
+const SC = { on: false, stream: null, hits: {}, nameOnly: {}, frames: 0, busy: false };
+function openScanner() {
+  const o = document.createElement('div'); o.className = 'scanner'; o.id = 'scanner';
+  o.innerHTML = `<video id="sv" playsinline muted autoplay></video>
+    <div class="guide" id="guide"><i></i><i></i><i></i><i></i></div>
+    <div class="stop"><button class="btn ghost small" id="sx">Stäng</button></div>
+    <div class="sbot"><p id="sst">Startar kameran…</p><p class="sread" id="srd"></p>
+      <label class="btn ghost small" for="cam" id="sphoto" hidden>Ta en bild istället</label></div>`;
+  document.body.appendChild(o); document.body.style.overflow = 'hidden';
+  $('#sx').onclick = closeScanner;
+  $('#sphoto').addEventListener('click', () => setTimeout(closeScanner, 300));
+  startScanner();
+}
+function closeScanner() {
+  SC.on = false;
+  if (SC.stream) SC.stream.getTracks().forEach(t => t.stop()); SC.stream = null;
+  const o = $('#scanner'); if (o) o.remove(); document.body.style.overflow = '';
+}
+const sst = (t, r) => { const a = $('#sst'), b = $('#srd'); if (a && t != null) a.textContent = t; if (b && r != null) b.textContent = r; };
+async function startScanner() {
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('nocam');
+    SC.stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+    const v = $('#sv'); if (!v) { SC.stream.getTracks().forEach(t => t.stop()); return; }
+    v.srcObject = SC.stream; await v.play().catch(() => { });
+    try { const tr = SC.stream.getVideoTracks()[0]; const cap = tr.getCapabilities?.(); if (cap?.focusMode?.includes('continuous')) await tr.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch { }
+  } catch {
+    sst('Kameran gick inte att starta. Tillåt kameran för sidan i inställningarna, eller ta en bild istället.', '');
+    const p = $('#sphoto'); if (p) p.hidden = false; return;
+  }
+  sst('Laddar textigenkänningen… (första gången ca 3 MB)', '');
+  try { ocrProgress = () => { }; await getOcr(); } catch { sst('Textigenkänningen gick inte att ladda. Kontrollera nätet och försök igen.', ''); return; }
+  SC.on = true; SC.hits = {}; SC.nameOnly = {}; SC.frames = 0;
+  sst('Håll kortet inom ramen', '');
+  while (SC.on) {
+    try { await scanFrame(); } catch { }
+    await new Promise(r => setTimeout(r, 150));
+  }
+}
+// Klipper ut ramens del av videon
+function grabCard() {
+  const v = $('#sv'), g = $('#guide'); if (!v || !g || !v.videoWidth) return null;
+  const vr = v.getBoundingClientRect(), gr = g.getBoundingClientRect();
+  const k = Math.max(vr.width / v.videoWidth, vr.height / v.videoHeight);
+  const ox = (vr.width - v.videoWidth * k) / 2, oy = (vr.height - v.videoHeight * k) / 2;
+  let x = (gr.left - vr.left - ox) / k, y = (gr.top - vr.top - oy) / k, w = gr.width / k, h = gr.height / k;
+  const m = 0.03; x -= w * m; y -= h * m; w *= 1 + 2 * m; h *= 1 + 2 * m;
+  x = Math.max(0, x); y = Math.max(0, y); w = Math.min(w, v.videoWidth - x); h = Math.min(h, v.videoHeight - y);
+  const c = document.createElement('canvas'); c.width = Math.round(w); c.height = Math.round(h);
+  c.getContext('2d').drawImage(v, x, y, w, h, 0, 0, c.width, c.height); return c;
+}
+async function scanFrame() {
+  const card = grabCard(); if (!card) return;
+  const W = card.width, H = card.height, w = await getOcr();
+  SC.frames++;
+  // Kortnumret: nedre kanten, hela bredden (nya kort har det till vänster, äldre till höger)
+  await w.setParameters({ tessedit_pageseg_mode: '11', tessedit_char_whitelist: '0123456789/ ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz' });
+  const numC = cropTo(card, 0, H * 0.84, W, H * 0.16, 1600);
+  const rn = await w.recognize(numC);
+  if (!SC.on) return;
+  const info = findNumber(rn.data.text || '');
+  // Namnet: översta raden
+  await w.setParameters({ tessedit_pageseg_mode: '6', tessedit_char_whitelist: '' });
+  const rt = await w.recognize(cropTo(card, 0, H * 0.01, W * 0.85, H * 0.13, 1400));
+  if (!SC.on) return;
+  const nameText = (rt.data.text || '').replace(/\n/g, ' ').trim();
+  const nw = nameWord(nameText);
+  sst(null, [nw, info?.raw].filter(Boolean).join(' · '));
+
+  let cands = [], byNumber = false;
+  try {
+    if (info?.total) { cands = await ptcgFind(`number:"${info.num}" (set.printedTotal:${info.total} OR set.total:${info.total})`); byNumber = true; }
+    else if (info?.num && nw.length >= 4) { cands = await ptcgFind(`number:"${info.num}" name:${nw.slice(0, 3)}*`); byNumber = true; }
+    if (!cands.length && nw.length >= 4) { cands = await ptcgFind(`name:${nw.slice(0, 4)}*`); byNumber = false; }
+  } catch { sst('Kortdatabasen svarar inte just nu…', null); return; }
+  if (!SC.on) return;
+  cands.forEach(c => c._s = nameSim(c.name, nameText));
+  cands.sort((a, b) => b._s - a._s);
+  const best = cands[0];
+  if (byNumber && best && (best._s >= 0.5 || cands.length === 1)) {
+    SC.hits[best.id] = (SC.hits[best.id] || 0) + 1;
+    sst(`Hittade ${best.name} ${best.number}/${best.setTotal || ''}…`, null);
+    if (best._s >= 0.8 || SC.hits[best.id] >= 2) return foundCard(best, cands);
+    return;
+  }
+  if (best && best._s >= 0.8) {
+    const nm = best.name; SC.nameOnly[nm] = (SC.nameOnly[nm] || 0) + 1;
+    sst(`Ser ut som ${nm}. Håll så att kortnumret längst ner syns.`, null);
+    if (SC.nameOnly[nm] >= 6) {
+      closeScanner(); navigator.vibrate?.(40);
+      $('#q') && ($('#q').value = nm); runSearch(nm, 1);
+    }
+    return;
+  }
+  if (SC.frames > 3) sst('Håll kortet stilla inom ramen, med bra ljus och utan reflexer', null);
+}
+function foundCard(card, cands) {
+  closeScanner(); navigator.vibrate?.(40);
+  S.q = `${card.name} ${card.number}${card.setTotal ? '/' + card.setTotal : ''}`; S.cards = cands; S.src = 'ptcg'; S.more = false; S.scanNote = 'Skannat kort. Fel kort? Välj ett annat nedan.'; S.scanErr = '';
+  location.hash = `#kort/ptcg/${encodeURIComponent(card.id)}`;
+}
+window.addEventListener('hashchange', () => { if ($('#scanner')) closeScanner(); });
 
 // ---------- Routning ----------
 function route() {
