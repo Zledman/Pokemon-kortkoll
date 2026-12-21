@@ -7,7 +7,7 @@
 const PTCG = 'https://api.pokemontcg.io/v2';
 const DEX = 'https://api.tcgdex.net/v2/en';
 const PAGE = 24;
-const APP_V = 7;
+const APP_V = 8;
 const FALLBACK_RATES = { EUR: 11.0, USD: 9.5 }; // används bara om kursen inte går att hämta
 const K = { col: 'kk.collection.v1', hist: 'kk.hist.v1', total: 'kk.total.v1', rates: 'kk.rates.v1', key: 'kk.apikey' };
 
@@ -205,6 +205,11 @@ function addToCol(card, vkey, qty) {
   else col.push({ src: card.src, id: card.id, name: card.name, number: card.number, setName: card.setName, setTotal: card.setTotal, img: card.img, variant: vkey, variantLabel: v?.label || 'Standard', qty, price, added: Date.now(), updated: Date.now() });
   saveCol(); recordTotal();
 }
+function takeFromCol(card, vkey, qty) {
+  const i = col.findIndex(x => x.src === card.src && x.id === card.id && x.variant === vkey); if (i < 0) return;
+  col[i].qty -= qty; if (col[i].qty <= 0) col.splice(i, 1);
+  saveCol(); recordTotal();
+}
 
 // ---------- Diagram ----------
 let ro;
@@ -257,12 +262,17 @@ function renderSearch() {
     </form>
     <button class="btn ghost scan" id="scanbtn" type="button">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
-      Skanna kort med kameran
+      Skanna ett kort
+    </button>
+    <button class="btn ghost scan" id="scanmany" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="11" height="14" rx="2"/><path d="M7 3h12a2 2 0 0 1 2 2v13"/></svg>
+      Skanna flera i rad till samlingen
     </button>
     <p class="hint">Sök på namnet på engelska och lägg gärna till kortnumret, t.ex. Charizard 4/102. <span style="opacity:.6">Version ${APP_V}</span></p>
     <div id="res"></div>`;
   $('#sf').addEventListener('submit', e => { e.preventDefault(); const q = $('#q').value.trim(); if (q) runSearch(q, 1); });
-  $('#scanbtn').addEventListener('click', openScanner);
+  $('#scanbtn').addEventListener('click', () => openScanner());
+  $('#scanmany').addEventListener('click', () => openScanner(true));
   drawResults();
   if (S.scroll) requestAnimationFrame(() => window.scrollTo(0, S.scroll));
 }
@@ -420,7 +430,7 @@ function renderCollection() {
       <div class="big">${sekFmt(t.sum)}</div>
       <div class="row"><span>${t.cards} kort</span><span>${t.unique} olika</span>${ch != null ? `<span>${chgHtml(ch)} sedan ${esc(prev.d)}</span>` : ''}${t.missing ? `<span>${t.missing} utan pris</span>` : ''}</div>
       ${th.length > 1 ? `<div class="fig" id="tfig"></div>` : ''}
-      <div class="tools"><button class="btn small" id="ref">Uppdatera priser</button><button class="btn ghost small" id="bak">Säkerhetskopia</button></div>
+      <div class="tools"><button class="btn small" id="ref">Uppdatera priser</button><button class="btn ghost small" id="many">Skanna flera kort</button><button class="btn ghost small" id="bak">Säkerhetskopia</button></div>
       ${lastUpd ? `<p class="note">Äldsta priset hämtades ${esc(new Date(lastUpd).toLocaleString('sv-SE', { dateStyle: 'short', timeStyle: 'short' }))}.</p>` : ''}
     </div>
     <div class="sortbar"><h2>${col.length} kort</h2>
@@ -435,13 +445,14 @@ function renderCollection() {
         <div class="add" style="margin-top:6px" data-k="${esc(itemKey(i))}">
           <div class="stepper"><button data-a="-" aria-label="En färre">−</button><span>${i.qty}</span><button data-a="+" aria-label="En till">+</button></div>
         </div></div>`;
-    }).join('')}</div>` : `<div class="state"><strong>Samlingen är tom</strong>Sök upp ett kort och tryck på Lägg till, så räknas värdet ihop här.<div class="more"><a class="btn" href="#sok" style="display:inline-flex;align-items:center;text-decoration:none">Sök kort</a></div>
+    }).join('')}</div>` : `<div class="state"><strong>Samlingen är tom</strong>Skanna korten i rad, eller sök upp ett kort och tryck på Lägg till, så räknas värdet ihop här.<div class="more"><button class="btn" id="many">Skanna flera kort</button></div><div class="more"><a class="btn ghost" href="#sok" style="display:inline-flex;align-items:center;text-decoration:none">Sök kort</a></div>
       <div class="more"><button class="btn ghost small" id="bak">Återställ säkerhetskopia</button></div></div>`}
     <dialog id="dlg"></dialog>`;
   const s = $('#sort'); if (s) { s.value = sortBy; s.onchange = () => { sortBy = s.value; save('kk.sort', sortBy); renderCollection(); }; }
   const tf = $('#tfig'); if (tf) lineChart(tf, th.map(h => ({ label: h.d.slice(5).replace('-', '/'), v: h.sek })));
   const r = $('#ref'); if (r) r.onclick = refreshAll;
   $('#bak').onclick = backupDialog;
+  $('#many').onclick = () => openScanner(true);
   view.querySelectorAll('[data-k]').forEach(el => el.addEventListener('click', e => {
     const b = e.target.closest('button'); if (!b) return;
     const it = col.find(i => itemKey(i) === el.dataset.k); if (!it) return;
@@ -579,19 +590,24 @@ async function ptcgFind(q) {
 function nameWord(t) {
   return (t.replace(/[^\p{L}'’.\- ]/gu, ' ').split(/\s+/).find(w => w.length >= 4 && !STOP.has(w.toLowerCase()) && lev(w.toLowerCase(), 'basic') > 1 && lev(w.toLowerCase(), 'stage') > 1) || '');
 }
-const SC = { on: false, stream: null, hits: {}, nameOnly: {}, frames: 0, busy: false };
-function openScanner() {
-  const o = document.createElement('div'); o.className = 'scanner'; o.id = 'scanner';
+const SC = { on: false, batch: null, stream: null, hits: {}, nameOnly: {}, frames: 0, busy: false };
+function openScanner(many = false) {
+  if ($('#scanner')) return;
+  SC.batch = many ? { last: null } : null; if (many) scanned = { items: [], missing: [] };
+  const o = document.createElement('div'); o.className = many ? 'scanner many' : 'scanner'; o.id = 'scanner';
   o.innerHTML = `<video id="sv" playsinline muted autoplay></video>
     <div class="guide" id="guide"><i></i><i></i><i></i><i></i></div>
-    <div class="stop"><button class="btn ghost small" id="sx">Stäng</button></div>
-    <div class="sbot"><p id="sst">Startar kameran…</p><p class="sread" id="srd"></p></div>`;
+    <div class="stop"><button class="btn ${many ? '' : 'ghost '}small" id="sx">${many ? 'Klar' : 'Stäng'}</button></div>
+    ${many ? '<div class="ssum" id="ssum" role="status"></div>' : ''}
+    <div class="sbot">${many ? '<div id="slast"></div>' : ''}<p id="sst">Startar kameran…</p><p class="sread" id="srd"></p></div>`;
   document.body.appendChild(o); document.body.style.overflow = 'hidden';
-  $('#sx').onclick = closeScanner;
+  $('#sx').onclick = many ? finishBatch : closeScanner;
+  if (many) drawBatch();
   startScanner();
 }
 function closeScanner() {
-  SC.on = false;
+  SC.on = false; SC.batch = null;
+  SC.lock?.release?.().catch(() => { }); SC.lock = null;
   if (SC.stream) SC.stream.getTracks().forEach(t => t.stop()); SC.stream = null;
   const o = $('#scanner'); if (o) o.remove(); document.body.style.overflow = '';
 }
@@ -606,10 +622,13 @@ async function startScanner() {
   } catch {
     sst('Kameran gick inte att starta. Tillåt kameran för den här sidan (i Safari: aA-menyn → Webbplatsinställningar → Kamera) och försök igen.', ''); return;
   }
+  // Håll skärmen tänd medan en hel hög skannas
+  if (SC.batch) navigator.wakeLock?.request('screen').then(l => { if (SC.batch) SC.lock = l; else l.release(); }).catch(() => { });
   sst('Laddar textigenkänningen… (första gången ca 3 MB)', '');
   try { ocrProgress = () => { }; await getOcr(); } catch { sst('Textigenkänningen gick inte att ladda. Kontrollera nätet och försök igen.', ''); return; }
+  if (!$('#scanner')) return;
   SC.on = true; SC.hits = {}; SC.nameOnly = {}; SC.frames = 0; SC.lastNum = null;
-  sst('Håll kortet inom ramen', '');
+  sst(SC.batch ? 'Håll första kortet inom ramen' : 'Håll kortet inom ramen', '');
   while (SC.on) {
     try { await scanFrame(); } catch { }
     await new Promise(r => setTimeout(r, 150));
@@ -637,7 +656,7 @@ async function scanFrame() {
   const z = [[0, 0.87, 0.55, 0.13, 1400], [0.45, 0.87, 0.55, 0.13, 1400], [0, 0.84, 1, 0.16, 1600]][SC.frames % 3];
   const rn = await w.recognize(cropTo(card, W * z[0], H * z[1], W * z[2], H * z[3], z[4]));
   if (!SC.on) return;
-  let info = findNumber(rn.data.text || '');
+  let info = findNumber(rn.data.text || ''); const fresh = !!info;
   if (info) SC.lastNum = { info, f: SC.frames }; else if (SC.lastNum && SC.frames - SC.lastNum.f <= 3) info = SC.lastNum.info;
   // Namnet: översta raden
   await w.setParameters({ tessedit_pageseg_mode: '6', tessedit_char_whitelist: '' });
@@ -663,6 +682,7 @@ async function scanFrame() {
             if (!info.total || String(d.setTotal) === info.total) { exact = d; break; }
           }
           if (!SC.on) return;
+          if (exact && SC.batch) return batchHit(exact, top[0]._s >= 0.85, fresh);
           if (exact) {
             SC.hits[exact.id] = (SC.hits[exact.id] || 0) + 1;
             sst(`Hittade ${exact.name} ${exact.number}/${exact.setTotal || ''}…`, null);
@@ -671,11 +691,14 @@ async function scanFrame() {
           }
         }
         SC.nameOnly[nm] = (SC.nameOnly[nm] || 0) + 1;
+        if (!info && SC.batch?.last && SC.batch.name === nm) { sst(`${nm} är läst. Lägg fram nästa kort.`, ''); return; }
         if (!info) {
           sst(`Ser ut som ${nm}. Håll så att kortnumret längst ner syns.`, null);
+          if (SC.batch) { if (SC.nameOnly[nm] >= 6) sst(`Kan inte läsa numret på ${nm}. Prova bättre ljus, eller ta nästa kort och sök upp det här sedan.`, null); return; }
           if (SC.nameOnly[nm] >= 6) return showNameResults(nm, same, '');
           return;
         }
+        if (SC.batch) return batchUnknown(nm, info, nameText, fresh);
         sst(`Ser ut som ${nm} ${info.raw}. Letar…`, null);
         if (SC.nameOnly[nm] >= 2) {
           const p = await ptcgExact(info, nameText);
@@ -687,9 +710,9 @@ async function scanFrame() {
       }
     }
     // 2) Inget läsbart namn: kortnummer + setstorlek i reservkällan, och namnet måste ändå likna
-    if (info?.total) { const p = await ptcgExact(info, nameText); if (!SC.on) return; if (p) { SC.hits[p.id] = (SC.hits[p.id] || 0) + 1; if (SC.hits[p.id] >= 2) return foundCard(p, [p]); return; } }
+    if (info?.total) { const p = await ptcgExact(info, nameText); if (!SC.on) return; if (p && SC.batch) return batchHit(p, false, fresh); if (p) { SC.hits[p.id] = (SC.hits[p.id] || 0) + 1; if (SC.hits[p.id] >= 2) return foundCard(p, [p]); return; } }
   } catch { sst('Kortdatabasen svarar inte just nu…', null); return; }
-  if (SC.frames > 3) sst('Håll kortet stilla inom ramen, med bra ljus och utan reflexer', null);
+  if (SC.frames > 3 && !(SC.batch?.last && Date.now() - SC.batch.at < 4000)) sst('Håll kortet stilla inom ramen, med bra ljus och utan reflexer', null);
 }
 async function ptcgExact(info, nameText) {
   if (!info?.total) return null;
@@ -720,14 +743,107 @@ function foundCard(card, cands) {
 }
 window.addEventListener('hashchange', () => { if ($('#scanner')) closeScanner(); });
 
+// ---------- Skanna flera kort i rad: varje kort läggs direkt i samlingen och kameran fortsätter ----------
+let scanned = { items: [], missing: [] }; // senaste omgången: items [{ card, vkey, qty }], missing ["Jirachi 012/015"]
+const rowSek = r => { const p = priceOf(variants(r.card).find(v => v.key === r.vkey)); return p ? toSek(p.amount, p.cur) : null; };
+const scannedSum = () => scanned.items.reduce((a, r) => ({ n: a.n + r.qty, sek: a.sek + (rowSek(r) || 0) * r.qty }), { n: 0, sek: 0 });
+const cardNo = c => c.number ? c.number + (c.setTotal ? '/' + c.setTotal : '') : '';
+function resetReads() { SC.hits = {}; SC.nameOnly = {}; SC.lastNum = null; }
+// Lägger till eller tar bort exemplar, både i samlingen och i omgångens lista
+function changeRow(r, d) {
+  if (d > 0) addToCol(r.card, r.vkey, d); else takeFromCol(r.card, r.vkey, -d);
+  r.qty += d; if (r.qty <= 0) scanned.items = scanned.items.filter(x => x !== r);
+}
+function batchHit(card, sure, fresh) {
+  const b = SC.batch, id = card.src + '|' + card.id;
+  // Kortet ligger kvar framför kameran: räkna det inte igen. Fler exemplar läggs till med +.
+  if (b.last === id) { resetReads(); sst(!scanned.items.some(r => r.card.id === card.id) ? `${card.name} är borttaget. Lägg fram nästa kort.` : `${card.name} är med. Lägg fram nästa kort, eller tryck + om du har fler likadana.`, ''); return; }
+  // Samma namn som förra kortet kan vara en felläst siffra, så kräv två nya avläsningar
+  const twin = b.name === card.name;
+  if (!twin || fresh) SC.hits[id] = (SC.hits[id] || 0) + 1;
+  if ((SC.hits[id] || 0) < (sure && !twin ? 1 : 2)) { sst(`Hittade ${card.name} ${cardNo(card)}…`, null); return; }
+  const vkey = variants(card)[0]?.key || 'std';
+  let r = scanned.items.find(x => x.card.src === card.src && x.card.id === card.id && x.vkey === vkey);
+  if (!r) r = { card, vkey, qty: 0 };
+  scanned.items = [r, ...scanned.items.filter(x => x !== r)];
+  changeRow(r, 1);
+  recordHist(`${id}|${vkey}`, rowSek(r));
+  b.last = id; b.name = card.name; b.at = Date.now(); resetReads();
+  navigator.vibrate?.(40);
+  const g = $('#guide'); g.classList.remove('ok'); void g.offsetWidth; g.classList.add('ok');
+  sst(`${card.name} tillagt. Lägg fram nästa kort.`, ''); drawBatch();
+}
+// Namnet går att läsa men numret finns inte i TCGdex
+async function batchUnknown(nm, info, nameText, fresh) {
+  const b = SC.batch, k = `${nm} ${info.raw}`;
+  if (scanned.missing.includes(k)) { sst(`${k} finns inte i databasen. Ta nästa kort.`, null); return; }
+  sst(`Ser ut som ${k}. Letar…`, null);
+  if (!fresh) return; // numret kan vara kvar från förra kortet
+  SC.nameOnly[k] = (SC.nameOnly[k] || 0) + 1;
+  if (SC.nameOnly[k] < (b.name === nm ? 4 : 2)) return;
+  const p = await ptcgExact(info, nameText);
+  if (!SC.on) return;
+  if (p) return batchHit(p, true, fresh);
+  scanned.missing.push(k); b.last = null; b.name = null; b.at = Date.now(); resetReads();
+  navigator.vibrate?.([40, 60, 40]); sst(`${k} finns inte i databasen och lades inte till. Ta nästa kort.`, ''); drawBatch();
+}
+function drawBatch() {
+  const s = scannedSum(), el = $('#ssum'); if (!el) return;
+  el.innerHTML = `<b>${sekFmt(s.sek)}</b><span>${s.n} kort skannade</span>${scanned.missing.length ? `<span>${scanned.missing.length} hittades inte</span>` : ''}`;
+  const r = scanned.items[0], l = $('#slast');
+  l.innerHTML = r ? `<div class="srow">${r.card.img ? `<img src="${esc(r.card.img)}" alt="">` : '<i></i>'}
+    <div><strong>${esc(r.card.name)}</strong><small>${esc([cardNo(r.card), r.card.setName].filter(Boolean).join(' · '))}</small><em>${rowSek(r) == null ? 'Inget pris' : sekFmt(rowSek(r))}</em></div>
+    <div class="stepper"><button data-d="-1" aria-label="Ta bort ett">−</button><span>${r.qty}</span><button data-d="1" aria-label="Lägg till ett till">+</button></div></div>` : '';
+  l.querySelectorAll('[data-d]').forEach(b => b.onclick = () => {
+    changeRow(r, +b.dataset.d);
+    if (r.qty <= 0) sst(`${r.card.name} borttaget. Lägg fram nästa kort.`, '');
+    drawBatch();
+  });
+}
+function finishBatch() {
+  closeScanner();
+  if (!scanned.items.length && !scanned.missing.length) { route(); return; }
+  if (location.hash === '#skannat') route(); else location.hash = '#skannat';
+}
+function renderScanned() {
+  if (!scanned.items.length && !scanned.missing.length) { location.replace('#samling'); return; }
+  const s = scannedSum();
+  view.innerHTML = `<h1>Skannade kort</h1>
+    <div class="total"><div class="lbl" style="color:var(--mute);font-size:14px">Värde på korten du skannade</div>
+      <div class="big">${sekFmt(s.sek)}</div>
+      <div class="row"><span>${s.n} kort tillagda i samlingen</span><span>Hela samlingen: ${sekFmt(totals().sum)}</span></div>
+      <div class="tools"><button class="btn small" id="again">Skanna fler</button><a class="btn ghost small" href="#samling">Visa samlingen</a></div></div>
+    ${scanned.missing.length ? `<div class="panel"><h2>Hittades inte</h2><p class="note" style="margin-top:6px">De här korten finns inte i prisdatabasen och lades inte till:</p><ul class="miss">${scanned.missing.map(m => `<li>${esc(m)}</li>`).join('')}</ul></div>` : ''}
+    <div class="slist">${scanned.items.map((r, i) => {
+      const vs = variants(r.card), k = rowSek(r);
+      return `<div class="srow" data-i="${i}">${r.card.img ? `<img src="${esc(r.card.img)}" alt="" loading="lazy">` : '<i></i>'}
+        <div><strong><a href="#kort/${esc(r.card.src)}/${encodeURIComponent(r.card.id)}">${esc(r.card.name)}</a></strong><small>${esc([cardNo(r.card), r.card.setName].filter(Boolean).join(' · '))}</small><em>${k == null ? 'Inget pris' : sekFmt(k * r.qty)}</em>
+        ${vs.length > 1 ? `<select aria-label="Variant av ${esc(r.card.name)}">${vs.map(v => `<option value="${v.key}" ${v.key === r.vkey ? 'selected' : ''}>${esc(v.label)}</option>`).join('')}</select>` : ''}</div>
+        <div class="stepper"><button data-d="-1" aria-label="Ta bort ett">−</button><span>${r.qty}</span><button data-d="1" aria-label="Lägg till ett till">+</button></div></div>`;
+    }).join('')}</div>`;
+  $('#again').onclick = () => openScanner(true);
+  view.querySelectorAll('[data-i]').forEach(el => {
+    const r = scanned.items[+el.dataset.i];
+    el.querySelectorAll('[data-d]').forEach(b => b.onclick = () => { changeRow(r, +b.dataset.d); renderScanned(); });
+    const sel = el.querySelector('select');
+    if (sel) sel.onchange = () => {
+      const q = r.qty; takeFromCol(r.card, r.vkey, q); r.vkey = sel.value; addToCol(r.card, r.vkey, q);
+      const same = scanned.items.find(x => x !== r && x.card.id === r.card.id && x.card.src === r.card.src && x.vkey === r.vkey);
+      if (same) { r.qty += same.qty; scanned.items = scanned.items.filter(x => x !== same); }
+      renderScanned();
+    };
+  });
+}
+
 // ---------- Routning ----------
 function route() {
   const h = location.hash || '#sok';
-  const tab = h.startsWith('#samling') ? 'samling' : 'sok';
+  const tab = h.startsWith('#samling') || h === '#skannat' ? 'samling' : 'sok';
   document.querySelectorAll('.tabs a').forEach(a => { if (a.dataset.tab === tab) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
   if (ro) { ro.disconnect(); ro = null; }
   const m = h.match(/^#kort\/(ptcg|dex)\/(.+)$/);
   if (m) { window.scrollTo(0, 0); renderCard(m[1], decodeURIComponent(m[2])); return; }
+  if (h === '#skannat') { window.scrollTo(0, 0); renderScanned(); return; }
   if (tab === 'samling') { window.scrollTo(0, 0); renderCollection(); return; }
   renderSearch();
 }
