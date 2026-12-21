@@ -156,3 +156,4 @@ textarea{width:100%;min-height:140px;border-radius:12px;border:1px solid var(--l
 .tools a.btn{display:inline-flex;align-items:center;text-decoration:none}
 .guide.ok i{animation:gok 1.2s}
 @keyframes gok{0%,70%{border-color:var(--up);transform:scale(1.25)}}
+@media(max-height:760px){.many .guide{top:41.5%;width:min(76vw,calc(60vh*63/88))}}
