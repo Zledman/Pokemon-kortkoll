@@ -586,9 +586,9 @@ async function ptcgFind(q) {
   const j = await getJSON(`${PTCG}/cards?q=${encodeURIComponent(q)}&pageSize=100&select=id,name,number,rarity,set,images,cardmarket,tcgplayer`, ptcgHeaders());
   const r = (j.data || []).map(fromPtcg); qCache.set(q, r); return r;
 }
-// Det första ordet i namnraden som ser ut som ett namn
-function nameWord(t) {
-  return (t.replace(/[^\p{L}'’.\- ]/gu, ' ').split(/\s+/).find(w => w.length >= 4 && !STOP.has(w.toLowerCase()) && lev(w.toLowerCase(), 'basic') > 1 && lev(w.toLowerCase(), 'stage') > 1) || '');
+// Ord i namnraden som kan vara kortets namn, i ordning (etiketten BASIC läses ibland som skräp före namnet)
+function nameWords(t) {
+  return [...new Set(t.replace(/[^\p{L}'’.\- ]/gu, ' ').split(/\s+/).filter(w => w.length >= 4 && !STOP.has(w.toLowerCase()) && lev(w.toLowerCase(), 'basic') > 1 && lev(w.toLowerCase(), 'stage') > 1))].slice(0, 3);
 }
 const SC = { on: false, batch: null, stream: null, hits: {}, nameOnly: {}, frames: 0, busy: false };
 function openScanner(many = false) {
@@ -653,23 +653,25 @@ async function scanFrame() {
   // Kortnumret: nedre kanten, hela bredden (nya kort har det till vänster, äldre till höger)
   await w.setParameters({ tessedit_pageseg_mode: '11', tessedit_char_whitelist: '0123456789/ ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz' });
   // Växla mellan nedre vänstra hörnet (nya kort), nedre högra (äldre kort) och hela nederkanten
-  const z = [[0, 0.87, 0.55, 0.13, 1400], [0.45, 0.87, 0.55, 0.13, 1400], [0, 0.84, 1, 0.16, 1600]][SC.frames % 3];
-  const rn = await w.recognize(cropTo(card, W * z[0], H * z[1], W * z[2], H * z[3], z[4]));
+  const z = [[0, 0.87, 0.55, 0.13, 1400, 0.01], [0.45, 0.87, 0.55, 0.13, 1400, 0.03], [0, 0.84, 1, 0.16, 1600, 0]][SC.frames % 3];
+  const dy = [0, 0.015, -0.015][Math.floor(SC.frames / 3) % 3]; // flytta utsnittet lite varje varv, så att en felläsning inte upprepas
+  const rn = await w.recognize(cropTo(card, W * z[0], H * (z[1] + dy), W * z[2], H * Math.min(z[3], 1 - z[1] - dy), z[4]));
   if (!SC.on) return;
   let info = findNumber(rn.data.text || ''); const fresh = !!info;
   if (info) SC.lastNum = { info, f: SC.frames }; else if (SC.lastNum && SC.frames - SC.lastNum.f <= 3) info = SC.lastNum.info;
-  // Namnet: översta raden
+  // Namnet: översta raden, med lite olika höjd varje gång
   await w.setParameters({ tessedit_pageseg_mode: '6', tessedit_char_whitelist: '' });
-  const rt = await w.recognize(cropTo(card, 0, H * 0.01, W * 0.85, H * 0.13, 1400));
+  const rt = await w.recognize(cropTo(card, 0, H * Math.max(0, z[5] + dy), W * 0.85, H * 0.13, 1400));
   if (!SC.on) return;
   const nameText = (rt.data.text || '').replace(/\n/g, ' ').trim();
-  const nw = nameWord(nameText);
+  const nws = nameWords(nameText), nw = nws[0] || '';
   sst(null, [nw, info?.raw].filter(Boolean).join(' · '));
 
   try {
     // 1) Namnet (tål felstavning) i TCGdex, sedan rätt nummer och setstorlek bland korten med det namnet
-    if (nw.length >= 4) {
-      const list = (await dexList(nw.slice(0, 4))).map(dexBrief);
+    // Sök på ordets början, och på biten efter första bokstaven om den är felläst ("firachi")
+    for (const part of new Set(nws.flatMap(w => [w.slice(0, 4), w.slice(1, 5)]).filter(x => x.length === 4))) {
+      const list = (await dexList(part)).map(dexBrief);
       if (!SC.on) return;
       list.forEach(c => c._s = nameSim(c.name, nameText));
       const top = list.filter(c => c._s >= 0.75).sort((a, b) => b._s - a._s);
@@ -767,6 +769,9 @@ function batchHit(card, sure, fresh) {
   if (!r) r = { card, vkey, qty: 0 };
   scanned.items = [r, ...scanned.items.filter(x => x !== r)];
   changeRow(r, 1);
+  // Numret var felläst nyss: kortet fanns visst
+  if (b.miss?.nm === card.name) scanned.missing = scanned.missing.filter(k => k !== b.miss.k);
+  b.miss = null;
   recordHist(`${id}|${vkey}`, rowSek(r));
   b.last = id; b.name = card.name; b.at = Date.now(); resetReads();
   navigator.vibrate?.(40);
@@ -780,11 +785,11 @@ async function batchUnknown(nm, info, nameText, fresh) {
   sst(`Ser ut som ${k}. Letar…`, null);
   if (!fresh) return; // numret kan vara kvar från förra kortet
   SC.nameOnly[k] = (SC.nameOnly[k] || 0) + 1;
-  if (SC.nameOnly[k] < (b.name === nm ? 4 : 2)) return;
+  if (SC.nameOnly[k] < (b.name === nm ? 5 : 3)) return;
   const p = await ptcgExact(info, nameText);
   if (!SC.on) return;
   if (p) return batchHit(p, true, fresh);
-  scanned.missing.push(k); b.last = null; b.name = null; b.at = Date.now(); resetReads();
+  scanned.missing.push(k); b.miss = { k, nm }; b.last = null; b.name = null; b.at = Date.now(); resetReads();
   navigator.vibrate?.([40, 60, 40]); sst(`${k} finns inte i databasen och lades inte till. Ta nästa kort.`, ''); drawBatch();
 }
 function drawBatch() {
